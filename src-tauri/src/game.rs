@@ -13,12 +13,12 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
 
 use qcl_core::launch::{AccountInfo, LaunchLayout, LaunchOptions, build_launch_command};
 use qcl_java::{JavaSource, detect, inspect, select};
 use qcl_platform::launch_context;
-use qcl_runtime::{CrashReport, LogStream, spawn};
+use qcl_runtime::crash::ReportSnapshot;
+use qcl_runtime::{CrashReport, LaunchOutcome, LogStream, spawn};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
@@ -68,12 +68,33 @@ impl From<&CrashReport> for CrashReportPayload {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GameExitEvent {
-    /// 退出码。被信号终止时为 `null`。
+    /// 退出码。用户主动停止或被信号终止时为 `null`。
     pub code: Option<i32>,
     /// 运行时长（秒）。
     pub duration_secs: f64,
     /// 本次运行产生的崩溃报告（没有则为 `null`）。
     pub crash_report: Option<CrashReportPayload>,
+}
+
+impl GameExitEvent {
+    fn from_outcome(outcome: LaunchOutcome, reports: &ReportSnapshot) -> Self {
+        // Windows 主动停止也会得到非零退出码。只对真正异常退出的游戏查找崩溃报告。
+        let code = if outcome.cancelled {
+            None
+        } else {
+            outcome.exit_code
+        };
+        let crash_report = if code.is_some_and(|code| code != 0) {
+            reports.latest().as_ref().map(CrashReportPayload::from)
+        } else {
+            None
+        };
+        Self {
+            code,
+            duration_secs: outcome.duration.as_secs_f64(),
+            crash_report,
+        }
+    }
 }
 
 /// 一次游戏运行。
@@ -138,6 +159,7 @@ pub async fn launch_game(
     state: tauri::State<'_, AppState>,
     version: String,
     loader: Option<String>,
+    loader_kind: Option<String>,
 ) -> Result<(), String> {
     let _directory = state.use_directory()?;
     let (downloader, game_dir) = state.context()?;
@@ -150,11 +172,12 @@ pub async fn launch_game(
         &downloader,
         &version,
         loader.as_deref(),
-        crate::install::LoaderKind::parse(
+        // 当前请求优先。旧界面没有传入种类时才使用设置中的上次选择。
+        crate::install::LoaderKind::parse(loader_kind.as_deref().or_else(|| {
             settings
                 .active()
-                .and_then(|instance| instance.loader_kind.as_deref()),
-        ),
+                .and_then(|instance| instance.loader_kind.as_deref())
+        })),
         // 启动路径不会跑安装器，不需要代理，也不需要加载器安装进度。
         None,
         None,
@@ -231,18 +254,20 @@ pub async fn launch_game(
     )
     .map_err(|error| format!("组装启动命令失败：{error}"))?;
 
-    let mut process = spawn(&command, &game_dir).map_err(|error| error.to_string())?;
-
     let session = GameSession::new(meta.id.clone());
-    {
+    let (mut process, reports) = {
+        // 交接目录锁前先登记进程，让运行状态和文件占用保持一致。
         let mut slot = state.game.lock().map_err(|_| "状态锁已中毒")?;
+        if slot.is_some() {
+            return Err("游戏已在运行".to_owned());
+        }
+        // 先记下本次启动前已存在的近期报告，避免二次启动时沿用上一局的诊断。
+        let reports = ReportSnapshot::capture(&game_dir);
+        let process = spawn(&command, &game_dir).map_err(|error| error.to_string())?;
         *slot = Some(Arc::clone(&session));
-    }
+        (process, reports)
+    };
 
-    // 记下启动时刻：只有这之后写出的崩溃报告才属于这一局。
-    let started = SystemTime::now();
-    // 崩溃报告在后台任务里找，所以目录要活过这个函数。
-    let report_dir = game_dir.clone();
     let handle = app.clone();
     let slot_handle = Arc::clone(&state.game);
     tauri::async_runtime::spawn(async move {
@@ -264,34 +289,8 @@ pub async fn launch_game(
             })
             .await;
 
-        // 只有异常退出才找报告：正常退出（0）时目录里那份一定是旧的。
-        let exit_code = outcome.as_ref().ok().and_then(|outcome| outcome.exit_code);
-        let crash_report = if exit_code.is_some_and(|code| code != 0) {
-            qcl_runtime::crash::find_since(&report_dir, started)
-                .and_then(|path| qcl_runtime::crash::read(&path))
-                .as_ref()
-                .map(CrashReportPayload::from)
-        } else {
-            None
-        };
-
-        // 无论成功失败都要释放槽位，否则界面会一直显示「运行中」。
-        if let Ok(mut slot) = slot_handle.lock() {
-            // 只清理自己这一场：期间可能已经开始了新的一局。
-            if slot
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &session))
-            {
-                *slot = None;
-            }
-        }
-
         let payload = match outcome {
-            Ok(outcome) => GameExitEvent {
-                code: outcome.exit_code,
-                duration_secs: outcome.duration.as_secs_f64(),
-                crash_report,
-            },
+            Ok(outcome) => GameExitEvent::from_outcome(outcome, &reports),
             Err(error) => {
                 let _ = handle.emit(
                     GAME_LOG_EVENT,
@@ -307,7 +306,15 @@ pub async fn launch_game(
                 }
             }
         };
+        // 最后一行日志与本次退出事件均发出后，下一局才能启动。
         let _ = handle.emit(GAME_EXIT_EVENT, payload);
+        if let Ok(mut slot) = slot_handle.lock()
+            && slot
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &session))
+        {
+            *slot = None;
+        }
     });
 
     Ok(())
@@ -417,6 +424,39 @@ mod tests {
     use crate::settings::{DEFAULT_PLAYER_NAME, Settings};
     use qcl_runtime::CrashReport;
     use std::path::PathBuf;
+
+    #[test]
+    fn rapid_restart_does_not_reuse_the_previous_crash_report() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let reports = qcl_runtime::crash::directory(dir.path());
+        std::fs::create_dir_all(&reports).unwrap();
+        let old = reports.join("crash-old-client.txt");
+        std::fs::write(&old, b"Description: previous game").unwrap();
+        let snapshot = super::ReportSnapshot::capture(dir.path());
+        let outcome = qcl_runtime::LaunchOutcome {
+            exit_code: Some(1),
+            cancelled: false,
+            duration: std::time::Duration::from_millis(80),
+        };
+        let event = GameExitEvent::from_outcome(outcome, &snapshot);
+        assert_eq!(event.code, Some(1));
+        assert!(event.crash_report.is_none());
+    }
+
+    #[test]
+    fn manual_stop_does_not_report_a_crash_even_with_a_nonzero_exit_code() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let outcome = qcl_runtime::LaunchOutcome {
+            exit_code: Some(1),
+            cancelled: true,
+            duration: std::time::Duration::from_millis(4500),
+        };
+        let event =
+            GameExitEvent::from_outcome(outcome, &super::ReportSnapshot::capture(dir.path()));
+        assert_eq!(event.code, None);
+        assert_eq!(event.duration_secs, 4.5);
+        assert!(event.crash_report.is_none());
+    }
 
     #[test]
     fn exit_event_carries_crash_report_in_camel_case() {

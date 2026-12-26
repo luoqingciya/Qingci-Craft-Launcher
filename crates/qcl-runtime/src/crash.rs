@@ -10,6 +10,7 @@
 //!
 //! 只依赖 `std`：定位与解析都是纯逻辑，可在无 GUI 的 CI 里逐条测。
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -62,37 +63,68 @@ pub fn directory(game_dir: &Path) -> PathBuf {
     game_dir.join("crash-reports")
 }
 
-/// 找 `since` 之后生成的最新一份崩溃报告。
-///
-/// 只认 `since` 之后的文件：上一局的旧报告还在目录里，把它的结论贴到这一次崩溃上
-/// 比什么都不显示更糟——用户会去修一个根本不存在的问题。
-pub fn find_since(game_dir: &Path, since: SystemTime) -> Option<PathBuf> {
-    let cutoff = since.checked_sub(CLOCK_SLACK).unwrap_or(since);
+/// 启动时的崩溃报告快照。只保留可能落在时间戳容差内的旧报告摘要。
+pub struct ReportSnapshot {
+    game_dir: PathBuf,
+    cutoff: SystemTime,
+    existing: HashMap<PathBuf, (SystemTime, Option<CrashReport>)>,
+}
 
-    let mut best: Option<(SystemTime, PathBuf)> = None;
-    for entry in std::fs::read_dir(directory(game_dir)).ok()? {
-        let Ok(entry) = entry else { continue };
-        let path = entry.path();
-        if !is_report(&path) {
-            continue;
-        }
-        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
-            continue;
-        };
-        if modified < cutoff {
-            continue;
-        }
-        // 同一秒内可能连写两份（客户端 + 服务端），用文件名兜底保证结果确定：
-        // 游戏自己的命名带时间戳，字典序即时间序。
-        let better = match &best {
-            None => true,
-            Some((best_time, best_path)) => (modified, &path) > (*best_time, best_path),
-        };
-        if better {
-            best = Some((modified, path));
+impl ReportSnapshot {
+    /// 在创建进程之前调用，避免把上一局刚写完的报告归给这一次。
+    pub fn capture(game_dir: &Path) -> Self {
+        Self::capture_at(game_dir, SystemTime::now())
+    }
+
+    fn capture_at(game_dir: &Path, started: SystemTime) -> Self {
+        let cutoff = started.checked_sub(CLOCK_SLACK).unwrap_or(started);
+        let existing = candidates(game_dir, cutoff)
+            .map(|(modified, path)| {
+                // 同一秒内报告可能被同名覆盖，低精度时间戳也可能完全不变。
+                let report = read(&path);
+                (path, (modified, report))
+            })
+            .collect();
+        Self {
+            game_dir: game_dir.to_owned(),
+            cutoff,
+            existing,
         }
     }
-    best.map(|(_, path)| path)
+
+    /// 返回这一局新写入的最新报告。相同时间戳下仍按名称排序。
+    pub fn latest(&self) -> Option<CrashReport> {
+        let (_, path) = candidates(&self.game_dir, self.cutoff)
+            .filter(|(modified, path)| match self.existing.get(path) {
+                Some((old_time, old_report)) if old_time == modified => {
+                    read(path).is_some_and(|report| Some(&report) != old_report.as_ref())
+                }
+                _ => true,
+            })
+            .max()?;
+        read(&path)
+    }
+}
+
+/// 严格按修改时间查找最新报告。需要兼容低精度时间戳时请在启动前使用 [`ReportSnapshot`]。
+pub fn find_since(game_dir: &Path, since: SystemTime) -> Option<PathBuf> {
+    candidates(game_dir, since).max().map(|(_, path)| path)
+}
+
+fn candidates(game_dir: &Path, cutoff: SystemTime) -> impl Iterator<Item = (SystemTime, PathBuf)> {
+    std::fs::read_dir(directory(game_dir))
+        .into_iter()
+        .flatten()
+        .filter_map(move |entry| {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            if !is_report(&path) {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            let modified = meta.modified().ok()?;
+            (meta.is_file() && modified >= cutoff).then_some((modified, path))
+        })
 }
 
 /// 文件名形如 `crash-2026-10-25_12.34.56-client.txt`。
@@ -308,6 +340,65 @@ java.lang.OutOfMemoryError: Java heap space
 
         let found = find_since(dir.path(), SystemTime::now() - Duration::from_secs(60));
         assert_eq!(found.as_deref(), Some(path.as_path()));
+    }
+
+    #[test]
+    fn rapid_restart_without_a_new_report_ignores_both_recent_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let reports = super::directory(dir.path());
+        create_dir_all(&reports).unwrap();
+        let old = reports.join("crash-a-client.txt");
+        write(&old, SAMPLE).unwrap();
+        write(reports.join("crash-b-server.txt"), SAMPLE).unwrap();
+        let latest = reports.join("crash-b-server.txt");
+        let started =
+            std::fs::metadata(&latest).unwrap().modified().unwrap() + Duration::from_secs(1);
+        assert!(find_since(dir.path(), started).is_none());
+        let snapshot = super::ReportSnapshot::capture_at(dir.path(), started);
+        assert!(snapshot.latest().is_none());
+    }
+
+    #[test]
+    fn new_report_with_a_rounded_timestamp_wins_over_a_recent_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let reports = super::directory(dir.path());
+        create_dir_all(&reports).unwrap();
+        let old = reports.join("crash-z-server.txt");
+        write(&old, SAMPLE).unwrap();
+        let rounded = std::fs::metadata(&old).unwrap().modified().unwrap();
+        let started = rounded + Duration::from_secs(2);
+        let snapshot = super::ReportSnapshot::capture_at(dir.path(), started);
+        let new = reports.join("crash-a-client.txt");
+        write(&new, "Description: new report").unwrap();
+        File::options()
+            .write(true)
+            .open(&new)
+            .unwrap()
+            .set_modified(rounded)
+            .unwrap();
+        assert_eq!(snapshot.latest().unwrap().path, new);
+    }
+
+    #[test]
+    fn same_name_and_timestamp_can_still_contain_a_new_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let reports = super::directory(dir.path());
+        create_dir_all(&reports).unwrap();
+        let path = reports.join("crash-a-client.txt");
+        write(&path, "Description: old").unwrap();
+        let rounded = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let snapshot = super::ReportSnapshot::capture_at(dir.path(), rounded);
+        write(&path, "Description: new").unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(rounded)
+            .unwrap();
+        assert_eq!(
+            snapshot.latest().unwrap().description.as_deref(),
+            Some("new")
+        );
     }
 
     #[test]

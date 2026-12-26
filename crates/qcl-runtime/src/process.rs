@@ -41,15 +41,17 @@ pub struct LogLine {
 pub struct LaunchOutcome {
     /// 退出码。被信号终止时为 `None`。
     pub exit_code: Option<i32>,
-    /// 从启动到退出的耗时。
+    /// 是否由启动器主动终止。Windows 上终止后的退出码也可能是非零整数。
+    pub cancelled: bool,
+    /// 从启动到退出的耗时，不计退出后等待管道关闭的时间。
     pub duration: Duration,
 }
 
 impl LaunchOutcome {
-    /// 是否正常退出（退出码为 0）。
+    /// 是否正常退出（未主动终止且退出码为 0）。
     #[must_use]
     pub fn is_success(&self) -> bool {
-        self.exit_code == Some(0)
+        !self.cancelled && self.exit_code == Some(0)
     }
 }
 
@@ -59,12 +61,20 @@ pub enum LaunchError {
     /// 无法启动进程（可执行文件不存在、权限不足等）。
     #[error("无法启动游戏进程：{0}")]
     Spawn(#[source] std::io::Error),
+    /// 请求结束进程失败。
+    #[error("无法终止游戏进程：{0}")]
+    Kill(#[source] std::io::Error),
+    /// 获取进程退出状态失败。
+    #[error("无法等待游戏进程退出：{0}")]
+    Wait(#[source] std::io::Error),
 }
 
 /// 一个正在运行的游戏进程。
 pub struct GameProcess {
     child: Child,
     pid: Option<u32>,
+    started: Instant,
+    outcome: Option<LaunchOutcome>,
     logs: mpsc::Receiver<LogLine>,
 }
 
@@ -86,48 +96,32 @@ impl GameProcess {
 
     /// 强制结束进程。
     pub async fn kill(&mut self) -> Result<(), LaunchError> {
-        self.child.kill().await.map_err(LaunchError::Spawn)
+        if self.outcome.is_none() {
+            let (status, cancelled) = match self.child.try_wait().map_err(LaunchError::Wait)? {
+                Some(status) => (status, false),
+                None => {
+                    self.child.start_kill().map_err(LaunchError::Kill)?;
+                    (self.child.wait().await.map_err(LaunchError::Wait)?, true)
+                }
+            };
+            self.outcome = Some(LaunchOutcome {
+                exit_code: status.code(),
+                cancelled,
+                duration: self.started.elapsed(),
+            });
+        }
+        Ok(())
     }
 
     /// 等待进程结束，期间把日志逐行交给回调。
     ///
     /// 用 `select!` 同时推进「读日志」与「等退出」：如果先等退出再读日志，
     /// 管道缓冲区写满后子进程会被阻塞，表现为游戏卡死。
-    pub async fn wait<F>(&mut self, mut on_line: F) -> Result<LaunchOutcome, LaunchError>
+    pub async fn wait<F>(&mut self, on_line: F) -> Result<LaunchOutcome, LaunchError>
     where
         F: FnMut(LogLine),
     {
-        let started = Instant::now();
-
-        let status = loop {
-            tokio::select! {
-                line = self.logs.recv() => {
-                    if let Some(line) = line {
-                        on_line(line);
-                    }
-                }
-                status = self.child.wait() => {
-                    break status.map_err(LaunchError::Spawn)?;
-                }
-            }
-        };
-
-        // 进程已退出，但管道里可能还有未读内容；读取端在 EOF 后会自行结束。
-        //
-        // 这里必须设时间上限：如果游戏派生了子进程并让它继承了 stdout/stderr
-        // （或者进程被 kill 而孙进程还活着），写端不会关闭，EOF 永远等不到，
-        // 收尾就会永久阻塞。宁可丢掉最后几行日志，也不能让「等待退出」卡死。
-        let drain = async {
-            while let Some(line) = self.logs.recv().await {
-                on_line(line);
-            }
-        };
-        let _ = tokio::time::timeout(LOG_DRAIN_TIMEOUT, drain).await;
-
-        Ok(LaunchOutcome {
-            exit_code: status.code(),
-            duration: started.elapsed(),
-        })
+        self.wait_or_cancel(std::future::pending(), on_line).await
     }
 
     /// 等待进程结束，但允许外部取消。
@@ -147,25 +141,45 @@ impl GameProcess {
         F: FnMut(LogLine),
         C: Future<Output = ()>,
     {
-        enum Step {
-            Done(Result<LaunchOutcome, LaunchError>),
-            Cancel,
-        }
-
-        let step = tokio::select! {
-            outcome = self.wait(&mut on_line) => Step::Done(outcome),
-            () = cancel => Step::Cancel,
+        tokio::pin!(cancel);
+        let outcome = loop {
+            if let Some(outcome) = &self.outcome {
+                break outcome.clone();
+            }
+            tokio::select! {
+                // 若进程已经退出，保留实际退出原因。停止请求只作用于运行阶段。
+                biased;
+                status = self.child.wait() => {
+                    self.outcome = Some(LaunchOutcome {
+                        exit_code: status.map_err(LaunchError::Wait)?.code(),
+                        cancelled: false,
+                        duration: self.started.elapsed(),
+                    });
+                }
+                () = &mut cancel => self.kill().await?,
+                // 两条管道早于进程关闭时，模式不匹配会禁用这个分支，避免空转。
+                Some(line) = self.logs.recv() => on_line(line),
+            }
         };
 
-        match step {
-            Step::Done(outcome) => outcome,
-            Step::Cancel => {
-                self.kill().await?;
-                // 终止之后仍要走完 `wait`：日志通道里可能还有最后几行，
-                // 退出码也需要从子进程取回，而不是假定成功或失败。
-                self.wait(&mut on_line).await
+        // 进程退出后继续转发最后几行，再让调用者发送退出事件。孙进程可能继承
+        // 写端导致 EOF 永远不到；超时后停止接收新日志，但已入队的仍须交付。
+        let drain = async {
+            while let Some(line) = self.logs.recv().await {
+                on_line(line);
+            }
+        };
+        if tokio::time::timeout(LOG_DRAIN_TIMEOUT, drain)
+            .await
+            .is_err()
+        {
+            self.logs.close();
+            while let Some(line) = self.logs.recv().await {
+                on_line(line);
             }
         }
+
+        Ok(outcome)
     }
 }
 
@@ -193,9 +207,10 @@ pub fn spawn(command: &LaunchCommand, working_dir: &Path) -> Result<GameProcess,
     }
 
     let mut child = builder.spawn().map_err(LaunchError::Spawn)?;
+    let started = Instant::now();
     let pid = child.id();
 
-    // 两路日志汇入同一通道：调用方不需要分别处理，也天然保持相对顺序。
+    // 同一个流内保序。两个管道独立读取，跨流的先后取决于实际收到的顺序。
     let (sender, logs) = mpsc::channel(LOG_CHANNEL_CAPACITY);
     if let Some(stdout) = child.stdout.take() {
         spawn_reader(stdout, LogStream::Stdout, sender.clone());
@@ -204,14 +219,20 @@ pub fn spawn(command: &LaunchCommand, working_dir: &Path) -> Result<GameProcess,
         spawn_reader(stderr, LogStream::Stderr, sender);
     }
 
-    Ok(GameProcess { child, pid, logs })
+    Ok(GameProcess {
+        child,
+        pid,
+        started,
+        outcome: None,
+        logs,
+    })
 }
 
 /// 日志通道容量。设上限而不是无限缓冲：游戏刷日志的速度可以远超消费速度，
 /// 无界通道会把内存吃光。
 const LOG_CHANNEL_CAPACITY: usize = 4096;
 
-/// 进程退出后等待剩余日志的最长时间。
+/// 进程退出后等待管道关闭的最长时间。
 const LOG_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn spawn_reader<R>(reader: R, stream: LogStream, sender: mpsc::Sender<LogLine>)
@@ -219,17 +240,28 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(reader).lines();
+        let mut reader = BufReader::new(reader);
         loop {
-            match lines.next_line().await {
-                Ok(Some(text)) => {
-                    if sender.send(LogLine { stream, text }).await.is_err() {
-                        // 接收端已关闭，无需继续读取。
-                        break;
-                    }
+            // 先按字节分行。旧版 Java 或模组可能写出非 UTF-8 内容，单个坏字节
+            // 只替换为 U+FFFD，不能丢了这行之后的整条日志流。
+            let mut bytes = Vec::new();
+            let read = tokio::select! {
+                () = sender.closed() => break,
+                read = reader.read_until(b'\n', &mut bytes) => read,
+            };
+            if matches!(read, Ok(0) | Err(_)) {
+                break;
+            }
+            if bytes.last() == Some(&b'\n') {
+                bytes.pop();
+                if bytes.last() == Some(&b'\r') {
+                    bytes.pop();
                 }
-                Ok(None) => break,
-                Err(_) => break,
+            }
+            let text = String::from_utf8(bytes)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+            if sender.send(LogLine { stream, text }).await.is_err() {
+                break;
             }
         }
     });
