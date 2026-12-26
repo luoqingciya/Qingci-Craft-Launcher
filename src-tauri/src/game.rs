@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use qcl_core::launch::{AccountInfo, LaunchLayout, LaunchOptions, build_launch_command};
-use qcl_java::{JavaSource, detect, inspect, select};
+use qcl_java::JavaRequirement;
 use qcl_platform::launch_context;
 use qcl_runtime::crash::ReportSnapshot;
 use qcl_runtime::{CrashReport, LaunchOutcome, LogStream, spawn};
@@ -163,6 +163,7 @@ pub async fn launch_game(
 ) -> Result<(), String> {
     let _directory = state.use_directory()?;
     let (downloader, game_dir) = state.context()?;
+    let downloader = Arc::new(downloader.for_install());
     let settings = state.settings_snapshot()?;
 
     // 目标版本由「版本 + 加载器」确定性推导，不依赖界面上的临时状态：
@@ -185,50 +186,14 @@ pub async fn launch_game(
     )
     .await?;
 
+    // 先校验 Java，避免版本不合适时仍下载整个游戏。
+    let requirement = JavaRequirement::Game(meta.required_java_major().unwrap_or(8));
+    let java = crate::install::resolve_java(&game_dir, &settings, requirement).await?;
+
     // 启动前补齐文件。幂等，已就绪时几乎不花时间；
     // 缺文件时直接启动只会得到一句「找不到主类」，用户无从判断缺什么。
     let options = qcl_install::VersionInstallOptions::for_version(&meta.id);
     crate::install::install_with_progress(&app, &downloader, &meta, &options).await?;
-
-    // 选 Java。缺版本时明确失败——用低版本硬跑只会得到 UnsupportedClassVersionError。
-    let required = meta.required_java_major().unwrap_or(8);
-    let java = match &settings.java_path {
-        // 手动指定时仍要校验版本：「我选的」不等于「能跑」，否则错误会推迟到游戏启动后。
-        Some(executable) => {
-            let home = executable
-                .parent()
-                .and_then(Path::parent)
-                .ok_or_else(|| format!("无法从 {} 推断 Java 目录", executable.display()))?;
-            let installation = inspect(home, JavaSource::Explicit)
-                .ok_or_else(|| format!("无法识别指定的 Java：{}", executable.display()))?;
-
-            if installation.version.major < required {
-                return Err(format!(
-                    "指定的 Java {} 低于该版本所需的 {required}，请更换或改为自动选择",
-                    installation.version
-                ));
-            }
-            installation
-        }
-        None => {
-            let installations = detect(&[], Some(&game_dir.join("runtime")));
-            let Some(selected) = select(&installations, required) else {
-                let found = if installations.is_empty() {
-                    "（无）".to_owned()
-                } else {
-                    installations
-                        .iter()
-                        .map(|java| java.version.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                return Err(format!(
-                    "需要 Java {required}，但本机未找到。已探测到：{found}"
-                ));
-            };
-            selected.clone()
-        }
-    };
 
     let mut layout = LaunchLayout::standard(&meta.id);
     // `${game_directory}` 传绝对路径：游戏会用它拼存档与日志路径。
@@ -245,7 +210,7 @@ pub async fn launch_game(
         .unwrap_or_else(|| offline_account(&settings.player_name_or_default()));
 
     let command = build_launch_command(
-        &java.executable,
+        &java,
         &meta,
         &launch_context(),
         &layout,

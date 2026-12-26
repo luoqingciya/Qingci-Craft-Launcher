@@ -16,6 +16,7 @@ mod install;
 mod instance_dirs;
 mod mods;
 mod settings;
+mod sources;
 mod token_store;
 
 use std::path::{Path, PathBuf};
@@ -126,7 +127,7 @@ struct SettingsView {
     loader_version: Option<String>,
     /// 加载器种类：fabric / forge / neoforge。
     loader_kind: Option<String>,
-    /// 下载源：`official` / `bmclapi`。
+    /// 下载源：`auto` / `official` / `bmclapi`。
     download_source: String,
     /// 安装器代理，空串表示不使用。
     installer_proxy: String,
@@ -173,7 +174,7 @@ struct SettingsInput {
     memory_mb: Option<u32>,
     /// `None` 表示自动选择 Java。
     java_path: Option<String>,
-    /// 下载源：`official` / `bmclapi`，空或缺失表示官方。
+    /// 下载源：`auto` / `official` / `bmclapi`，空或缺失表示自动。
     download_source: Option<String>,
     /// 安装器代理（`host:port`）。空串或未传表示直连。
     #[serde(default)]
@@ -612,10 +613,14 @@ fn delete_instance(
 /// 探测顺序与自动选择一致（JAVA_HOME → PATH → 自管目录 → 平台常见目录），
 /// 因此下拉里的顺序本身就能说明「自动会选哪个」。
 #[tauri::command]
-fn list_java(state: tauri::State<'_, AppState>) -> Result<Vec<JavaOption>, String> {
+async fn list_java(state: tauri::State<'_, AppState>) -> Result<Vec<JavaOption>, String> {
     let (_, game_dir) = state.context()?;
 
-    let installations = qcl_java::detect(&[], Some(&game_dir.join("runtime")));
+    // 个别发行版需要实际执行 java -version，不能阻塞桌面 UI 线程。
+    let installations =
+        tokio::task::spawn_blocking(move || qcl_java::detect(&[], Some(&game_dir.join("runtime"))))
+            .await
+            .map_err(|error| format!("探测 Java 失败：{error}"))?;
 
     Ok(installations
         .into_iter()
@@ -853,6 +858,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_versions,
+            sources::test_download_sources,
             get_settings,
             save_settings,
             create_instance,

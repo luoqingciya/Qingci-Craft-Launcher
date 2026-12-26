@@ -59,7 +59,7 @@ pub struct Settings {
     /// 显式指定的 Java 可执行文件。`None` 表示自动选择。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub java_path: Option<PathBuf>,
-    /// 下载源：`None` 表示官方，`Some("bmclapi")` 表示国内镜像。
+    /// 下载源：缺省或 auto 表示自动，official 仅原站，bmclapi 优先使用镜像。
     ///
     /// 存字符串而不是枚举：配置文件是用户能改的，认不出的值要能回落，
     /// 而不是让启动器起不来。
@@ -404,6 +404,24 @@ mod tests {
     fn default_directory_is_inside_the_install_dir() {
         let install = PathBuf::from("/opt/qcl");
         assert_eq!(default_game_dir(&install), PathBuf::from("/opt/qcl/game"));
+    }
+
+    #[test]
+    fn download_policy_preserves_legacy_preferences() {
+        use qcl_net::DownloadSource;
+        for (stored, expected) in [
+            (None, DownloadSource::Auto),
+            (Some("auto"), DownloadSource::Auto),
+            (Some("official"), DownloadSource::Official),
+            (Some("bmclapi"), DownloadSource::Bmclapi),
+            (Some("unknown"), DownloadSource::Official),
+        ] {
+            let settings = Settings {
+                download_source: stored.map(str::to_owned),
+                ..Settings::default()
+            };
+            assert_eq!(settings.download_source(), expected);
+        }
     }
 
     #[test]
