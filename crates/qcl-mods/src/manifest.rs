@@ -45,18 +45,24 @@ fn manifest_path(mods_dir: &Path) -> PathBuf {
 /// 坏了不该让模组页打不开。
 #[must_use]
 pub fn load(mods_dir: &Path) -> Manifest {
-    std::fs::read_to_string(manifest_path(mods_dir))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    read_manifest(mods_dir).unwrap_or_default()
+}
+
+// 展示时仍可退回未知来源。修改前必须分清「首次安装」与「旧清单不可读」。
+pub(crate) fn read_manifest(mods_dir: &Path) -> Result<Manifest, ModError> {
+    match std::fs::read_to_string(manifest_path(mods_dir)) {
+        Ok(raw) => {
+            serde_json::from_str(&raw).map_err(|error| ModError::Manifest(error.to_string()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Manifest::new()),
+        Err(error) => Err(ModError::Manifest(error.to_string())),
+    }
 }
 
 /// 写回清单。失败时报错——否则「装了但记不下」会让更新检查一直漏。
 pub fn save(mods_dir: &Path, manifest: &Manifest) -> Result<(), ModError> {
-    std::fs::create_dir_all(mods_dir).map_err(|error| ModError::Download(error.to_string()))?;
-
     let raw = serde_json::to_string_pretty(manifest)?;
-    std::fs::write(manifest_path(mods_dir), raw)
+    qcl_net::write_atomic(&manifest_path(mods_dir), raw.as_bytes())
         .map_err(|error| ModError::Download(error.to_string()))
 }
 
@@ -67,7 +73,12 @@ pub fn remember(
     project_id: &str,
     version_number: &str,
 ) -> Result<(), ModError> {
-    let mut manifest = load(mods_dir);
+    let mut manifest = read_manifest(mods_dir)?;
+    if manifest.get(filename).is_some_and(|entry| {
+        entry.project_id == project_id && entry.version_number == version_number
+    }) {
+        return Ok(());
+    }
     manifest.insert(
         filename.to_owned(),
         InstalledMod {
@@ -80,7 +91,7 @@ pub fn remember(
 
 /// 忘掉一个被删除的模组。
 pub fn forget(mods_dir: &Path, filename: &str) -> Result<(), ModError> {
-    let mut manifest = load(mods_dir);
+    let mut manifest = read_manifest(mods_dir)?;
     if manifest.remove(filename).is_some() {
         save(mods_dir, &manifest)?;
     }
@@ -95,7 +106,9 @@ pub fn forget(mods_dir: &Path, filename: &str) -> Result<(), ModError> {
 pub fn prune(mods_dir: &Path, manifest: Manifest) -> Manifest {
     manifest
         .into_iter()
-        .filter(|(filename, _)| mods_dir.join(filename).is_file())
+        .filter(|(filename, _)| {
+            crate::sanitize_filename(filename).is_ok() && mods_dir.join(filename).is_file()
+        })
         .collect()
 }
 
@@ -120,37 +133,45 @@ pub struct InstalledEntry {
 /// 避免每次列表都碰一次磁盘。
 #[must_use]
 pub fn list_installed(mods_dir: &Path) -> Vec<InstalledEntry> {
-    let manifest = load(mods_dir);
-    let pruned = prune(mods_dir, manifest.clone());
-    if pruned.len() != manifest.len() {
-        // 写回失败不影响这次列表：清理是顺手做的事，不是列表的前提。
-        let _ = save(mods_dir, &pruned);
-    }
+    scan_installed(mods_dir, true).unwrap_or_default()
+}
 
-    let Ok(entries) = std::fs::read_dir(mods_dir) else {
-        // 目录不存在就是「还没装过模组」，不是错误。
-        return Vec::new();
+/// 列出可见文件。与下载或切换实例重叠时可关闭清理，避免将旧清单写回磁盘。
+pub fn scan_installed(mods_dir: &Path, cleanup: bool) -> std::io::Result<Vec<InstalledEntry>> {
+    let entries = match std::fs::read_dir(mods_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
-
-    let mut names: Vec<String> = entries
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().is_file())
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| name.ends_with(".jar"))
-        .collect();
-    names.sort();
-
-    names
+    let mut manifest = load(mods_dir);
+    let mut names = std::collections::BTreeSet::new();
+    for entry in entries {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.ends_with(".jar") && entry.file_type()?.is_file() {
+            names.insert(name);
+        }
+    }
+    if cleanup {
+        let previous = manifest.len();
+        manifest.retain(|name, _| names.contains(name));
+        if previous != manifest.len() {
+            let _ = save(mods_dir, &manifest);
+        }
+    }
+    Ok(names
         .into_iter()
         .map(|file_name| {
-            let known = pruned.get(&file_name);
+            let known = manifest.remove(&file_name);
             InstalledEntry {
-                project_id: known.map(|item| item.project_id.clone()),
-                version_number: known.map(|item| item.version_number.clone()),
+                project_id: known.as_ref().map(|item| item.project_id.clone()),
+                version_number: known.map(|item| item.version_number),
                 file_name,
             }
         })
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]
@@ -217,6 +238,25 @@ mod tests {
         std::fs::write(mods.join(".qcl-manifest.json"), b"{ not json").expect("应能写入");
 
         assert!(load(&mods).is_empty());
+    }
+
+    #[test]
+    fn readonly_scan_does_not_rewrite_a_manifest_during_installation() {
+        let dir = TempDir::new().unwrap();
+        let mods = dir.path().join("mods");
+        remember(&mods, "pending.jar", "A", "1.0").unwrap();
+        assert!(super::scan_installed(&mods, false).unwrap().is_empty());
+        assert!(load(&mods).contains_key("pending.jar"));
+        assert!(super::scan_installed(&mods.join(".qcl-manifest.json"), false).is_err());
+    }
+
+    #[test]
+    fn damaged_manifest_is_preserved_when_an_edit_is_attempted() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(".qcl-manifest.json");
+        std::fs::write(&path, b"{ broken").unwrap();
+        assert!(remember(dir.path(), "new.jar", "A", "1").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ broken");
     }
 
     #[test]

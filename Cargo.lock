@@ -3336,6 +3336,7 @@ dependencies = [
 name = "qcl-mods"
 version = "0.1.15"
 dependencies = [
+ "futures-util",
  "qcl-net",
  "serde",
  "serde_json",

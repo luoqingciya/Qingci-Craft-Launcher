@@ -182,16 +182,20 @@ pub struct InstalledModView {
 /// 手动放进 `mods/` 的 jar 也会列出来，只是没有来源。
 #[tauri::command]
 pub fn list_mods(state: tauri::State<'_, AppState>) -> Result<Vec<InstalledModView>, String> {
+    let guard = state.directory_use.try_read().ok();
     let (_, game_dir) = state.context()?;
 
-    Ok(qcl_mods::manifest::list_installed(&game_dir.join("mods"))
-        .into_iter()
-        .map(|entry| InstalledModView {
-            file_name: entry.file_name,
-            project_id: entry.project_id,
-            version_number: entry.version_number,
-        })
-        .collect())
+    Ok(
+        qcl_mods::manifest::scan_installed(&game_dir.join("mods"), guard.is_some())
+            .map_err(|error| format!("读取模组目录失败：{error}"))?
+            .into_iter()
+            .map(|entry| InstalledModView {
+                file_name: entry.file_name,
+                project_id: entry.project_id,
+                version_number: entry.version_number,
+            })
+            .collect(),
+    )
 }
 
 /// 一个必需依赖。
@@ -223,7 +227,8 @@ pub async fn mod_dependencies(
         .map_err(|error| error.to_string())?;
 
     let installed: std::collections::HashSet<String> =
-        qcl_mods::manifest::list_installed(&game_dir.join("mods"))
+        qcl_mods::manifest::scan_installed(&game_dir.join("mods"), false)
+            .map_err(|error| format!("读取模组目录失败：{error}"))?
             .into_iter()
             .filter_map(|entry| entry.project_id)
             .collect();
@@ -282,6 +287,8 @@ pub struct IncompatibleModDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateReportDto {
+    /// 请求或解析失败的文件，避免把未检查误报成已是最新。
+    pub failed: Vec<String>,
     /// 有新版本的模组。
     pub updates: Vec<ModUpdateDto>,
     /// 当前版本/加载器下没有可用文件的模组。
@@ -301,6 +308,7 @@ pub async fn check_mod_updates(
         .map_err(|error| error.to_string())?;
 
     Ok(UpdateReportDto {
+        failed: report.failed,
         updates: report
             .updates
             .into_iter()
@@ -335,19 +343,15 @@ pub async fn update_mod(
     loader: String,
 ) -> Result<Vec<String>, String> {
     let _directory = state.use_directory()?;
-    let (downloader, game_dir) = state.context()?;
-
-    let installed = qcl_mods::install_with_dependencies(downloader, &project_id, &version, &loader)
-        .await
-        .map_err(|error| error.to_string())?;
-
-    // 新版本换了文件名时，旧文件要删掉，否则游戏会同时加载两个版本。
-    let replaced = installed
-        .iter()
-        .any(|path| path == &format!("mods/{old_file}"));
-    if !replaced {
-        qcl_mods::remove(&game_dir, &old_file).map_err(|error| error.to_string())?;
-    }
-
-    Ok(installed)
+    let (downloader, _) = state.context()?;
+    qcl_mods::update_from(
+        downloader,
+        qcl_mods::MODRINTH_API,
+        &project_id,
+        &old_file,
+        &version,
+        &loader,
+    )
+    .await
+    .map_err(|error| error.to_string())
 }

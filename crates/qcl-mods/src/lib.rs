@@ -10,12 +10,12 @@
 //! 2. [`resolve_file`]：把项目解析成「一个具体要下载的文件」
 //! 3. [`install`]：下载并校验到 `mods/`
 //!
-//! 依赖解析（模组的依赖树）刻意没做：Modrinth 的依赖关系不保证完整，
-//! 猜错了会让人装上一个启动即崩的组合。缺依赖时游戏自己的日志说得更清楚。
+//! 批量安装只处理标记为必需的依赖，先完成依赖再替换主文件。
 
 pub mod manifest;
 pub mod zh_names;
 
+use futures_util::{StreamExt, stream};
 use qcl_net::{DownloadOps, DownloadOptions, DownloadPlan, DownloadTask, HttpDownloader};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -77,6 +77,10 @@ pub enum ModError {
     #[error("网络错误：{0}")]
     Network(String),
 
+    /// 清单写入前读取原有数据失败。
+    #[error("读取模组来源清单失败，已保留原清单：{0}")]
+    Manifest(String),
+
     /// 响应无法解析。
     #[error("响应解析失败：{0}")]
     Parse(#[from] serde_json::Error),
@@ -88,6 +92,14 @@ pub enum ModError {
     /// 文件名不安全（含路径分隔符或 `..`）。
     #[error("文件名不安全：{0}")]
     UnsafeFilename(String),
+
+    /// 文件名已被手动安装的文件或另一个项目占用。
+    #[error("模组文件冲突，已保留原文件：{0}")]
+    Conflict(String),
+
+    /// 已有依赖没有出现在当前版本的兼容构建中，不能盲目并排安装两份。
+    #[error("已有依赖 {0} 不在兼容列表中，请先在「已安装」中检查更新")]
+    DependencyMismatch(String),
 
     /// 下载或校验失败。
     #[error("下载失败：{0}")]
@@ -257,6 +269,17 @@ pub async fn resolve_file_from(
     game_version: &str,
     loader: &str,
 ) -> Result<ModFile, ModError> {
+    resolve_build(downloader, api, project_id, game_version, loader, None).await
+}
+
+async fn resolve_build(
+    downloader: &HttpDownloader,
+    api: &str,
+    project_id: &str,
+    game_version: &str,
+    loader: &str,
+    installed_dependency: Option<&str>,
+) -> Result<ModFile, ModError> {
     let url = format!(
         "{}/project/{}/version?game_versions={}&loaders={}",
         api.trim_end_matches('/'),
@@ -272,13 +295,23 @@ pub async fn resolve_file_from(
 
     let versions: Vec<VersionEntry> = serde_json::from_str(&raw)?;
 
-    // 上游按发布时间倒序返回，取第一个有文件的版本即最新。
+    // 主模组按发布时间取最新构建。依赖已有兼容构建时复用它，
+    // 避免给同一实例装上两个不同版本的 Fabric API 等公共依赖。
     for version in versions {
         let Some(file) = pick_primary(&version.files) else {
             continue;
         };
+        if installed_dependency.is_some_and(|name| name != file.filename) {
+            continue;
+        }
 
-        if file.hashes.sha1.len() != 40 {
+        if file.hashes.sha1.len() != 40
+            || !file
+                .hashes
+                .sha1
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
             return Err(ModError::Download(format!(
                 "{} 缺少有效的 SHA-1，无法校验",
                 file.filename
@@ -296,7 +329,7 @@ pub async fn resolve_file_from(
         return Ok(ModFile {
             project_id: project_id.to_owned(),
             version_number: version.version_number,
-            filename: file.filename.clone(),
+            filename: sanitize_filename(&file.filename)?,
             url: file.url.clone(),
             sha1: file.hashes.sha1.clone(),
             size: file.size,
@@ -304,11 +337,24 @@ pub async fn resolve_file_from(
         });
     }
 
-    Err(ModError::NoCompatibleFile(project_id.to_owned()))
+    match installed_dependency {
+        Some(name) => Err(ModError::DependencyMismatch(name.to_owned())),
+        None => Err(ModError::NoCompatibleFile(project_id.to_owned())),
+    }
 }
 
 /// 把文件下载到 `<游戏目录>/mods/`，并校验 SHA-1。
 pub async fn install(downloader: Arc<HttpDownloader>, file: &ModFile) -> Result<String, ModError> {
+    install_checked(downloader, file)
+        .await
+        .map(|(path, _)| path)
+}
+
+// 同名不保证内容一致。已有的手动文件只能在校验一致时复用，不能直接覆盖。
+async fn install_checked(
+    downloader: Arc<HttpDownloader>,
+    file: &ModFile,
+) -> Result<(String, bool), ModError> {
     let safe = sanitize_filename(&file.filename)?;
     let path = format!("mods/{safe}");
 
@@ -320,6 +366,21 @@ pub async fn install(downloader: Arc<HttpDownloader>, file: &ModFile) -> Result<
     };
 
     let mods_dir = downloader.game_dir().join("mods");
+    let known = manifest::read_manifest(&mods_dir)?;
+    match std::fs::symlink_metadata(mods_dir.join(&safe)) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(ModError::Conflict(safe));
+            }
+            match known.get(&safe) {
+                Some(entry) if entry.project_id == file.project_id => {}
+                None if downloader.is_present(&task).await => {}
+                _ => return Err(ModError::Conflict(safe)),
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(ModError::Download(error.to_string())),
+    }
     let ops: Arc<dyn DownloadOps> = downloader;
     let report = qcl_net::execute_plan(
         &DownloadPlan { tasks: vec![task] },
@@ -333,14 +394,9 @@ pub async fn install(downloader: Arc<HttpDownloader>, file: &ModFile) -> Result<
         return Err(ModError::Download(failure.error.to_string()));
     }
 
-    // 记下来源，更新检查才有依据。失败不影响安装本身——
-    // 最坏情况是这个模组不参与更新检查。
-    if let Err(error) = manifest::remember(&mods_dir, &safe, &file.project_id, &file.version_number)
-    {
-        eprintln!("记录模组来源失败：{error}");
-    }
-
-    Ok(path)
+    // 记录失败时保留旧版，让更新流程可以重试。
+    manifest::remember(&mods_dir, &safe, &file.project_id, &file.version_number)?;
+    Ok((path, report.downloaded > 0))
 }
 
 /// 只保留文件名部分，并拒绝任何可能导致越界的写法。
@@ -348,7 +404,9 @@ pub async fn install(downloader: Arc<HttpDownloader>, file: &ModFile) -> Result<
 /// 文件名来自远端，不能假设它规矩：`../../evil.jar` 这种一旦被接受就会写到游戏目录之外。
 fn sanitize_filename(filename: &str) -> Result<String, ModError> {
     let trimmed = filename.trim();
-    let unsafe_name = trimmed.is_empty()
+    let unsafe_name = !trimmed.ends_with(".jar")
+        || trimmed != filename
+        || trimmed.contains(':')
         || trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.contains("..")
@@ -368,10 +426,6 @@ fn sanitize_filename(filename: &str) -> Result<String, ModError> {
 /// （防止通过符号链接跳到别处）。
 pub fn remove(game_dir: &std::path::Path, filename: &str) -> Result<(), ModError> {
     let safe = sanitize_filename(filename)?;
-    if !safe.ends_with(".jar") {
-        return Err(ModError::UnsafeFilename(filename.to_owned()));
-    }
-
     let mods_dir = game_dir.join("mods");
     let target = mods_dir.join(&safe);
 
@@ -383,11 +437,14 @@ pub fn remove(game_dir: &std::path::Path, filename: &str) -> Result<(), ModError
         return Err(ModError::Download(format!("{safe} 不存在")));
     };
 
-    if !real.starts_with(&root) {
+    if real.parent() != Some(root.as_path())
+        || !std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_file())
+    {
         return Err(ModError::UnsafeFilename(filename.to_owned()));
     }
 
-    std::fs::remove_file(&real).map_err(|error| ModError::Download(error.to_string()))?;
+    manifest::read_manifest(&mods_dir)?;
+    std::fs::remove_file(&target).map_err(|error| ModError::Download(error.to_string()))?;
 
     // 清单里的条目一起清掉，否则更新检查会对一个不存在的文件反复报「有新版本」。
     manifest::forget(&mods_dir, &safe)?;
@@ -449,7 +506,7 @@ fn encode_query_value(value: &str) -> String {
 /// 边界：
 /// - 深度上限 [`MAX_DEPENDENCY_DEPTH`]，防止上游数据出问题时无限递归
 /// - 同一个项目只装一次（用访问集合去重，也顺带处理循环依赖）
-/// - 已存在同名文件的跳过，因此重复点「安装」不会重复下载
+/// - 校验通过的文件直接复用，重复点「安装」不会重复下载
 pub async fn install_with_dependencies(
     downloader: Arc<HttpDownloader>,
     project_id: &str,
@@ -557,31 +614,83 @@ pub async fn install_with_dependencies_from(
     game_version: &str,
     loader: &str,
 ) -> Result<Vec<String>, ModError> {
-    let mut installed = Vec::new();
-    let mut visited: Vec<String> = Vec::new();
-    let mut queue: Vec<(String, usize)> = vec![(project_id.to_owned(), 0)];
+    let main = resolve_file_from(&downloader, api, project_id, game_version, loader).await?;
+    install_resolved(downloader, api, &main, game_version, loader).await
+}
 
-    while let Some((id, depth)) = queue.pop() {
-        if visited.iter().any(|seen| seen == &id) {
+/// 更新前重新确认来源。新旧文件是否同名由主文件决定，不能从本次下载列表推断，
+/// 因为已经校验通过的文件会被跳过。
+pub async fn update_from(
+    downloader: Arc<HttpDownloader>,
+    api: &str,
+    project_id: &str,
+    old_file: &str,
+    game_version: &str,
+    loader: &str,
+) -> Result<Vec<String>, ModError> {
+    let old_file = sanitize_filename(old_file)?;
+    let mods = downloader.game_dir().join("mods");
+    let original = manifest::read_manifest(&mods)?
+        .remove(&old_file)
+        .filter(|item| item.project_id == project_id)
+        .ok_or_else(|| ModError::Conflict(old_file.clone()))?;
+    let main = resolve_file_from(&downloader, api, project_id, game_version, loader).await?;
+    let installed =
+        install_resolved(Arc::clone(&downloader), api, &main, game_version, loader).await?;
+    if main.filename != old_file {
+        if manifest::read_manifest(&mods)?.get(&old_file) != Some(&original) {
+            return Err(ModError::Conflict(old_file));
+        }
+        remove(downloader.game_dir(), &old_file)?;
+    }
+    Ok(installed)
+}
+
+async fn install_resolved(
+    downloader: Arc<HttpDownloader>,
+    api: &str,
+    main: &ModFile,
+    game_version: &str,
+    loader: &str,
+) -> Result<Vec<String>, ModError> {
+    use std::collections::{HashSet, VecDeque};
+
+    let mut visited = HashSet::from([main.project_id.clone()]);
+    let mut filenames = HashSet::from([main.filename.clone()]);
+    let mut queue: VecDeque<_> = main.dependencies.iter().map(|id| (id.clone(), 1)).collect();
+    let mut dependencies = Vec::new();
+    let mods = downloader.game_dir().join("mods");
+    let known = manifest::read_manifest(&mods)?;
+    while let Some((id, depth)) = queue.pop_front() {
+        if !visited.insert(id.clone()) {
             continue;
         }
-        visited.push(id.clone());
-
-        let file = resolve_file_from(&downloader, api, &id, game_version, loader).await?;
-
-        // 同名文件已存在就跳过：重复安装同一模组不该再下载一次。
-        let relative = format!("mods/{}", file.filename);
-        if !downloader.game_dir().join(&relative).is_file() {
-            installed.push(install(Arc::clone(&downloader), &file).await?);
+        let existing = known
+            .iter()
+            .find(|(name, entry)| {
+                entry.project_id == id
+                    && sanitize_filename(name).is_ok()
+                    && mods.join(name).is_file()
+            })
+            .map(|(name, _)| name.as_str());
+        let file = resolve_build(&downloader, api, &id, game_version, loader, existing).await?;
+        if !filenames.insert(file.filename.clone()) {
+            return Err(ModError::Conflict(file.filename));
         }
-
         if depth + 1 < MAX_DEPENDENCY_DEPTH {
-            for dependency in &file.dependencies {
-                queue.push((dependency.clone(), depth + 1));
-            }
+            queue.extend(file.dependencies.iter().map(|id| (id.clone(), depth + 1)));
         }
+        dependencies.push(file);
     }
 
+    // 先解析完整依赖树。任一依赖找不到或下载失败，都不替换当前主模组。
+    let mut installed = Vec::new();
+    for file in dependencies.iter().rev().chain(std::iter::once(main)) {
+        let (path, downloaded) = install_checked(Arc::clone(&downloader), file).await?;
+        if downloaded {
+            installed.push(path);
+        }
+    }
     Ok(installed)
 }
 
@@ -602,8 +711,7 @@ pub struct ModUpdate {
 
 /// 检查已安装模组的更新与兼容性。
 ///
-/// 判断「有新版本」的依据是**文件名不同**：Modrinth 的每个版本文件名都带版本号，
-/// 同名意味着同一个文件。这比解析版本号字符串可靠——各作者的命名格式差别很大。
+/// 文件名变化或同名文件的内容与最新构建不同都需要更新。
 ///
 /// 清单里没有的（用户手动丢进 `mods/` 的 jar）不参与检查：无法可靠地反推项目 id。
 pub async fn check_updates(
@@ -630,6 +738,8 @@ pub struct IncompatibleMod {
 /// `incompatible` 是「这个模组在当前版本下根本跑不起来，得自己想办法」。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UpdateReport {
+    /// 查询或解析失败的文件名单。不能把未完成的查询算作最新或不兼容。
+    pub failed: Vec<String>,
     /// 有新版本的模组。
     pub updates: Vec<ModUpdate>,
     /// 当前版本/加载器下没有可用文件的模组。
@@ -644,15 +754,27 @@ pub async fn check_updates_from(
     loader: &str,
 ) -> Result<UpdateReport, ModError> {
     let mods_dir = downloader.game_dir().join("mods");
-    let manifest = manifest::prune(&mods_dir, manifest::load(&mods_dir));
+    let manifest = manifest::prune(&mods_dir, manifest::read_manifest(&mods_dir)?);
 
     let mut report = UpdateReport::default();
 
-    for (file_name, installed) in manifest {
-        match resolve_file_from(downloader, api, &installed.project_id, game_version, loader).await
-        {
+    // 有界并发，避免逐个等待网络响应。按清单顺序消费结果，界面顺序稳定。
+    let mut checks = stream::iter(manifest)
+        .map(|(file_name, installed)| async move {
+            let result =
+                resolve_file_from(downloader, api, &installed.project_id, game_version, loader)
+                    .await;
+            (file_name, installed, result)
+        })
+        .buffered(4);
+    while let Some((file_name, installed, result)) = checks.next().await {
+        match result {
             Ok(latest) => {
-                if latest.filename != file_name {
+                if latest.filename != file_name
+                    || !downloader
+                        .verify_file(&format!("mods/{file_name}"), &latest.sha1)
+                        .await
+                {
                     report.updates.push(ModUpdate {
                         file_name,
                         project_id: installed.project_id,
@@ -668,7 +790,7 @@ pub async fn check_updates_from(
                 file_name,
                 project_id: installed.project_id,
             }),
-            Err(_) => {}
+            Err(_) => report.failed.push(file_name),
         }
     }
 
