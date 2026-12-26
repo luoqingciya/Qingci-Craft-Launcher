@@ -7,9 +7,9 @@
 use std::path::{Path, PathBuf};
 
 use qcl_java::{
-    JavaInstallation, JavaSource, JavaVersion, detect, discover_in, inspect, is_java_home,
-    java_executable_name, parse_java_version, parse_java_version_output, parse_release_file,
-    select,
+    JavaInstallation, JavaRequirement, JavaSource, JavaVersion, SelectionError, detect,
+    discover_in, inspect, is_java_home, java_executable, java_executable_name, parse_java_version,
+    parse_java_version_output, parse_release_file, resolve_java, runtime_platform_key, select,
 };
 use tempfile::TempDir;
 
@@ -133,6 +133,71 @@ fn selection_never_downgrades() {
 }
 
 #[test]
+fn installer_prefers_game_java_but_only_game_enforces_the_game_minimum() {
+    let candidates = [
+        installation(7),
+        installation(8),
+        installation(17),
+        installation(21),
+    ];
+    let installer = JavaRequirement::Installer(21);
+    assert_eq!(installer.select(&candidates), Some(&candidates[3]));
+    assert_eq!(installer.select(&candidates[..3]), Some(&candidates[2]));
+    assert_eq!(installer.select(&candidates[..2]), Some(&candidates[1]));
+    assert!(installer.select(&candidates[..1]).is_none());
+    assert!(JavaRequirement::Game(21).select(&candidates[..3]).is_none());
+}
+
+#[test]
+fn explicit_java_is_used_for_both_installer_and_game() {
+    let dir = TempDir::new().expect("临时目录");
+    let java = java_executable(&fake_jdk(dir.path(), "manual", "21.0.1"));
+    fake_jdk(dir.path(), "exact", "17.0.1");
+    for requirement in [JavaRequirement::Installer(17), JavaRequirement::Game(17)] {
+        let found = resolve_java(Some(&java), Some(dir.path()), requirement).expect("手动选择");
+        assert_eq!(found.executable, java);
+        assert_eq!(found.source, JavaSource::Explicit);
+        assert_eq!(found.version.major, 21);
+    }
+}
+
+#[test]
+fn invalid_or_old_manual_java_never_falls_back_to_auto() {
+    let dir = TempDir::new().expect("临时目录");
+    let home = fake_jdk(dir.path(), "manual", "1.7.0");
+    fake_jdk(dir.path(), "other", "21.0.1");
+    let sibling = home.join("bin").join("javac");
+    std::fs::write(&sibling, b"").expect("同目录的非 Java 文件");
+    for (requirement, minimum) in [
+        (JavaRequirement::Installer(21), 8),
+        (JavaRequirement::Game(21), 21),
+    ] {
+        for path in [&sibling, &home.join("bin").join("missing")] {
+            assert!(matches!(
+                resolve_java(Some(path), Some(dir.path()), requirement),
+                Err(SelectionError::InvalidExecutable(_))
+            ));
+        }
+        assert!(matches!(
+            resolve_java(Some(&java_executable(&home)), Some(dir.path()), requirement),
+            Err(SelectionError::TooOld(_, required)) if required == minimum
+        ));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn manual_symlink_keeps_its_path_and_reads_the_target_version() {
+    let dir = TempDir::new().expect("临时目录");
+    let target = java_executable(&fake_jdk(dir.path(), "actual", "21.0.1"));
+    let alias = dir.path().join("java");
+    std::os::unix::fs::symlink(target, &alias).expect("建立符号链接");
+    let java = resolve_java(Some(&alias), None, JavaRequirement::Game(21)).expect("识别符号链接");
+    assert_eq!(java.executable, alias);
+    assert_eq!(java.version.major, 21);
+}
+
+#[test]
 fn discover_finds_direct_children_and_macos_bundles() {
     let dir = TempDir::new().expect("应能创建临时目录");
     let root = dir.path();
@@ -222,4 +287,22 @@ fn detect_scans_managed_root() {
 
     assert_eq!(managed_hits.len(), 1);
     assert_eq!(managed_hits[0].version.major, 25);
+}
+
+#[test]
+fn detect_scans_installed_component_under_current_platform_only() {
+    let Some(platform) = runtime_platform_key() else {
+        return;
+    };
+    let dir = TempDir::new().expect("临时目录");
+    let runtime = dir.path().join("runtime");
+    let component = runtime.join("java-runtime-epsilon");
+    let expected = fake_jdk(&component, platform, "25.0.4");
+    fake_jdk(&component, "other-platform", "17.0.1");
+    let found: Vec<_> = detect(&[], Some(&runtime))
+        .into_iter()
+        .filter(|jdk| jdk.source == JavaSource::Managed)
+        .map(|jdk| jdk.home)
+        .collect();
+    assert_eq!(found, [expected]);
 }
