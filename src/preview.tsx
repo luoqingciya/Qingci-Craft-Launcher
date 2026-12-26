@@ -8,7 +8,7 @@
 //! 调布局与配色时不必起桌面壳、也不必真的下载一个版本。
 //!
 //! ```bash
-//! pnpm dev   # 打开 http://localhost:1420/preview.html
+//! pnpm dev   # 打开 http://localhost:5173/preview.html
 //! ```
 
 import { StrictMode, useState } from "react";
@@ -26,7 +26,7 @@ import "./styles.css";
  * 模组页会真的发 IPC 请求。预览页跑在浏览器里、没有 Tauri，不塞这层的话
  * 切到「模组」只会看到一片错误态——调样式时毫无参考价值。
  *
- * 只覆盖模组页用到的几个命令；其余返回 `null`，调用方自己会落到错误分支。
+ * 只覆盖模组页与下载源测试用到的命令；其余返回 `null`，调用方自己会落到错误分支。
  */
 const MOCK_CATEGORIES = [
   { id: "optimization", label: "性能优化" },
@@ -85,6 +85,11 @@ if (!("__TAURI_INTERNALS__" in window)) {
     value: {
       invoke: async (command: string) => {
         switch (command) {
+          case "test_download_sources":
+            return [
+              { source: "official", elapsedMs: 480, error: null },
+              { source: "bmclapi", elapsedMs: 96, error: null },
+            ];
           case "list_mods":
             return [
               {
@@ -140,9 +145,11 @@ const LOADERS: LoaderOption[] = [
   { version: "0.21.0-beta.2", stable: false },
 ];
 
+const GAME_DIR = "C:\\Users\\Luoqingci\\Desktop\\QingciCraftLauncher\\game";
+
 const SETTINGS: SettingsView = {
-  gameDir: "C:\\Users\\Luoqingci\\Desktop\\QingciCraftLauncher\\game",
-  defaultGameDir: "C:\\Users\\Luoqingci\\Desktop\\QingciCraftLauncher\\game",
+  gameDir: GAME_DIR,
+  defaultGameDir: GAME_DIR,
   isCustom: false,
   fallbackReason: null,
   playerName: "清辞",
@@ -152,8 +159,8 @@ const SETTINGS: SettingsView = {
   selectedVersion: null,
   loaderVersion: null,
   loaderKind: null,
-  downloadSource: "official",
-  instances: [{ name: "默认", gameDir: "C:\\games\\qcl", isDefaultDir: false, active: true, selectedVersion: null, loaderVersion: null, loaderKind: null }],
+  downloadSource: "auto",
+  instances: [{ name: "默认", gameDir: GAME_DIR, isDefaultDir: true, canDeleteFiles: false, active: true, selectedVersion: null, loaderVersion: null, loaderKind: null }],
   activeInstance: "默认",
 };
 
@@ -178,6 +185,8 @@ function Preview() {
   const [selected, setSelected] = useState<string | null>("26.3");
   const [loader, setLoader] = useState("0.20.1");
   const [logs, setLogs] = useState(LOGS);
+  const [settings, setSettings] = useState(SETTINGS);
+  const [message, setMessage] = useState<string | null>(null);
 
   return (
     <LauncherView
@@ -198,7 +207,7 @@ function Preview() {
       // 想看崩溃卡片时，把这里换成 { exitCode: 1, headline: "…", lines: ["…"] }
       crash={null}
       onDismissCrash={() => {}}
-      onDismissMessage={() => {}}
+      onDismissMessage={() => setMessage(null)}
       onDismissError={() => {}}
       // 想看更新卡片时，把这里换成 { kind: "available", info: { version: "0.1.1", notes: "…" } }
       account={null}
@@ -220,19 +229,36 @@ function Preview() {
       }}
       onCheckUpdate={() => {}}
       onInstallUpdate={() => {}}
-      settings={SETTINGS}
+      settings={settings}
       javaOptions={[]}
       savingSettings={false}
       settingsError={null}
-      message="fabric-loader-0.20.1-26.3 已就绪：版本文件 3 个下载 / 76 个跳过，资产 5147 个，natives 6 个"
+      message={message}
       error={null}
       onSelectVersion={setSelected}
       onLoaderChange={setLoader}
-      onInstall={() => {}}
+      onInstall={() => setMessage("预览模式，未下载游戏文件")}
       onLaunch={() => {}}
       onStop={() => {}}
       onClearLogs={() => setLogs([])}
-      onSaveSettings={() => {}}
+      onSaveSettings={(input) => {
+        const gameDir = input.gameDir ?? SETTINGS.defaultGameDir;
+        setSettings({
+          ...settings,
+          gameDir,
+          isCustom: input.gameDir !== null,
+          instances: settings.instances.map((item) => ({
+            ...item,
+            gameDir,
+            isDefaultDir: input.gameDir === null,
+          })),
+          playerName: input.playerName ?? SETTINGS.playerName,
+          memoryMb: input.memoryMb,
+          javaPath: input.javaPath,
+          downloadSource: input.downloadSource ?? "auto",
+          installerProxy: input.installerProxy ?? "",
+        });
+      }}
       onRefreshJava={() => {}}
       onSwitchInstance={() => {}}
       onCreateInstance={() => {}}

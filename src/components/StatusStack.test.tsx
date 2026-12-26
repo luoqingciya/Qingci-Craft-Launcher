@@ -13,7 +13,6 @@ function renderStack(overrides: Partial<Parameters<typeof StatusStack>[0]> = {})
     progress: null,
     message: null,
     error: null,
-    mirrored: false,
     onDismissMessage: vi.fn(),
     onDismissError: vi.fn(),
     ...overrides,
@@ -30,7 +29,6 @@ describe("StatusStack", () => {
         progress={null}
         message={null}
         error={null}
-        mirrored={false}
         onDismissMessage={vi.fn()}
         onDismissError={vi.fn()}
       />,
@@ -49,11 +47,19 @@ describe("StatusStack", () => {
   it("走镜像时标注 BMCLAPI 来源", () => {
     // BMCLAPI 使用协议第 3 条：使用它的程序必须在下载界面或其他可视部分标明来源。
     renderStack({
-      progress: { phase: "versionFiles", completed: 3, total: 10, percent: 30 },
-      mirrored: true,
+      progress: { phase: "versionFiles", completed: 3, total: 10, percent: 30, source: "bmclapi" },
     });
 
     expect(screen.getByRole("link", { name: "BMCLAPI" })).toBeInTheDocument();
+  });
+
+  it("按实际使用过的来源显示混合下载及回退原因", () => {
+    renderStack({ progress: { phase: "loader", completed: 1, total: 2, percent: 50,
+      source: "mixed", fallback: "内容校验失败" } });
+    expect(screen.getByText(/正在安装加载器/)).toBeInTheDocument();
+    expect(screen.getByRole("link", {name: "BMCLAPI"}).parentElement).toHaveTextContent(
+      "已使用原站和BMCLAPI（内容校验失败，已换源）"
+    );
   });
 
   it("官方源不标注", () => {

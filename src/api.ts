@@ -21,6 +21,20 @@ export interface VersionSummary {
   releaseTime: string;
 }
 
+/** 自动选择、仅使用官方、BMCLAPI 优先。 */
+export type DownloadSource = "auto" | "official" | "bmclapi";
+
+/** 手动测速结果。两个源分别读取版本清单，不回退。 */
+export interface SourceTestResult {
+  source: Exclude<DownloadSource, "auto">;
+  elapsedMs: number;
+  error: string | null;
+}
+
+export function testDownloadSources(): Promise<SourceTestResult[]> {
+  return invoke<SourceTestResult[]>("test_download_sources");
+}
+
 /** 设置视图。字段与 Rust 侧 `SettingsView` 一一对应。 */
 export interface SettingsView {
   /** 当前生效的游戏目录。 */
@@ -51,8 +65,7 @@ export interface SettingsView {
    * 去请求 Fabric 的 profile（HTTP 400）。
    */
   loaderKind: string | null;
-  /** 下载源：`official` 或 `bmclapi`。 */
-  downloadSource: string;
+  downloadSource: DownloadSource;
   /**
    * 代理地址（`host:port`），空串表示直连。
    *
@@ -92,8 +105,8 @@ export interface SettingsInput {
   playerName: string | null;
   memoryMb: number | null;
   javaPath: string | null;
-  /** 下载源：`official` / `bmclapi`；`null` 表示官方。 */
-  downloadSource: string | null;
+  /** null 使用默认的自动策略。 */
+  downloadSource: DownloadSource | null;
   installerProxy?: string | null;
 }
 
@@ -109,8 +122,14 @@ export interface JavaOption {
   source: string;
 }
 
+/** 安装任务累计使用过的入口，缓存命中不计入。 */
+export interface DownloadUsage {
+  source?: "official" | "bmclapi" | "mixed" | null;
+  fallback?: string | null;
+}
+
 /** 安装结果摘要。 */
-export interface InstallSummary {
+export interface InstallSummary extends DownloadUsage {
   version: string;
   /** 版本文件计划数。 */
   files: number;
@@ -125,7 +144,7 @@ export interface InstallSummary {
 }
 
 /** 安装进度事件。 */
-export interface InstallProgressEvent {
+export interface InstallProgressEvent extends DownloadUsage {
   /**
    * `versionFiles`、`assets` 或 `loader`。
    *

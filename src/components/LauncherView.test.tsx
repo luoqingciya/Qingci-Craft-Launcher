@@ -96,8 +96,8 @@ function renderView(overrides: Partial<Parameters<typeof LauncherView>[0]> = {})
 describe("LauncherView", () => {
   it("下载界面标注 BMCLAPI 来源（走镜像时）", () => {
     renderView({
-      settings: { ...SETTINGS, downloadSource: "bmclapi" },
-      progress: { phase: "assets", completed: 1, total: 10, percent: 10 },
+      settings: { ...SETTINGS, downloadSource: "auto" },
+      progress: { phase: "assets", completed: 1, total: 10, percent: 10, source: "bmclapi" },
     });
 
     expect(screen.getByRole("link", { name: "BMCLAPI" })).toBeInTheDocument();
