@@ -447,6 +447,10 @@ mod tests {
         assert_eq!(path_java_home(&links), Some(home.canonicalize().unwrap()));
     }
 
+    // 并发 fork 时，子进程可能短暂继承另一个测试写脚本的文件描述符，
+    // 导致后者执行脚本时报 ETXTBSY。写入和启动都要在锁内完成。
+    static JAVA_SCRIPT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn fake_java(dir: &Path, script: &str) -> PathBuf {
         let file = dir.join("java");
         std::fs::write(&file, format!("#!/bin/sh\n{script}\n")).expect("写入模拟 Java");
@@ -457,6 +461,7 @@ mod tests {
 
     #[tokio::test]
     async fn process_probe_works_inside_a_runtime_and_requires_success() {
+        let _guard = JAVA_SCRIPT_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         for (redirect, code) in [("", 0), (">&2", 0), ("", 1)] {
             let script = format!(
@@ -474,6 +479,7 @@ exit {code}"#
 
     #[test]
     fn process_probe_times_out_and_reaps_a_hung_java() {
+        let _guard = JAVA_SCRIPT_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = fake_java(dir.path(), "exec sleep 10");
         let start = std::time::Instant::now();
