@@ -186,6 +186,7 @@ export function LauncherView({
   onDeleteInstance: (name: string, deleteFiles: boolean) => void;
 }) {
   const [tab, setTab] = useState<Tab>("home");
+  const [settingsDirty, setSettingsDirty] = useState(false);
   const [modsBusy, setModsBusy] = useState(false);
 
   // 回到启动页时刷新模组数量：在模组页装完/删完，这里应该立刻反映出来。
@@ -283,12 +284,13 @@ export function LauncherView({
                 key={item.id}
                 type="button"
                 role="tab"
+                disabled={update.kind === "installing" && !active}
                 id={`tab-${item.id}`}
                 aria-controls={active ? `panel-${item.id}` : undefined}
                 tabIndex={active ? 0 : -1}
                 aria-selected={active}
                 onClick={() => setTab(item.id)}
-                className={`relative flex items-center gap-2 rounded-lg px-3.5 py-2 text-[14px] transition-colors ${
+                className={`relative flex items-center gap-2 rounded-lg px-3.5 py-2 text-[14px] transition-colors disabled:opacity-50 ${
                   active
                     ? "bg-[var(--color-accent-soft)] font-medium text-[var(--color-accent-text)]"
                     : "text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]"
@@ -346,6 +348,7 @@ export function LauncherView({
               hasLoader={Boolean(loader)}
               busy={busy || modsBusy}
               status={status}
+              settingsDirty={settingsDirty}
               selectionLocked={selectionLocked}
               onPickVersion={() => setPicker("version")}
               onPickLoader={() => setPicker("loader-kind")}
@@ -358,6 +361,12 @@ export function LauncherView({
           </div>
 
           <div className="flex min-w-0 flex-1 flex-col bg-gradient-to-br from-[var(--color-canvas-from)] to-[var(--color-canvas-to)] p-4">
+            {settingsDirty && (
+              <button type="button" onClick={() => setTab("settings")}
+                className="mb-2 self-start rounded-lg bg-[var(--color-accent-soft)] px-3 py-1.5 text-[13px] text-[var(--color-accent-text)] hover:underline">
+                设置尚未保存，切换或新建实例前请先处理 → 返回设置
+              </button>
+            )}
             {!settings && settingsError && (
               <p role="alert" className="mb-3 max-h-28 select-text overflow-y-auto text-[13px] text-[var(--color-danger)] [overflow-wrap:anywhere]">
                 读取设置失败：{settingsError}
@@ -398,8 +407,9 @@ export function LauncherView({
         </div>
       )}
 
-      {tab === "settings" && (
-        <div role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" className="min-h-0 flex-1 overflow-y-auto bg-gradient-to-br from-[var(--color-canvas-from)] to-[var(--color-canvas-to)]">
+      {/* 有草稿时保留表单和滚动位置，保存或撤销后可正常卸载。 */}
+      {(tab === "settings" || settingsDirty) && (
+        <div hidden={tab !== "settings"} role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" className="min-h-0 flex-1 overflow-y-auto bg-gradient-to-br from-[var(--color-canvas-from)] to-[var(--color-canvas-to)]">
           <div className="mx-auto w-full max-w-[680px] px-6 py-6">
             {settings ? (
               <div className="rounded-2xl bg-[var(--color-surface-raised)] p-5 ring-1 ring-inset ring-[var(--color-border-subtle)]">
@@ -409,6 +419,7 @@ export function LauncherView({
                   saving={savingSettings}
                   instanceLocked={instanceLocked}
                   error={settingsError}
+                  onDirtyChange={setSettingsDirty}
                   onSave={onSaveSettings}
                   onRefreshJava={onRefreshJava}
                   onSwitchInstance={onSwitchInstance}
@@ -434,6 +445,7 @@ export function LauncherView({
             update={update}
             portable={portable}
             onCheck={onCheckUpdate}
+            installBlocked={settingsDirty ? "请先保存或撤销设置更改" : instanceLocked || savingSettings ? "请等待游戏退出或当前任务结束" : undefined}
             onInstall={onInstallUpdate}
           />
         </div>

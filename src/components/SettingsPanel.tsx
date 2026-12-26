@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 
 import {
@@ -64,6 +64,7 @@ export function SettingsPanel({
   instanceLocked = false,
   error,
   onSave,
+  onDirtyChange,
   onRefreshJava,
   onSwitchInstance,
   onCreateInstance,
@@ -77,6 +78,7 @@ export function SettingsPanel({
   instanceLocked?: boolean;
   error: string | null;
   onSave: (input: SettingsInput) => void;
+  onDirtyChange?: (dirty: boolean) => void;
   onRefreshJava: () => void;
   onSwitchInstance: (name: string) => void;
   onCreateInstance: (name: string) => void;
@@ -89,6 +91,7 @@ export function SettingsPanel({
   const [draft, setDraft] = useState<Draft>(() => toDraft(settings));
   const [baseline, setBaseline] = useState<SettingsView>(settings);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [cancelled, setCancelled] = useState<"gameDir" | "javaPath" | null>(null);
   // 实例的新建与重命名是即时生效的（不像上面那些字段要等「保存」），
   // 所以各自的输入放在本地状态里。
   const [newInstance, setNewInstance] = useState("");
@@ -97,22 +100,31 @@ export function SettingsPanel({
   const [confirmingDelete, setConfirmingDelete] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
 
-  // 外部设置变化时同步草稿（例如保存成功后后端返回了规范化后的路径）。
-  //
-  // 用「渲染期调整状态」而不是 useEffect：effect 里 setState 会多跑一轮渲染，
-  // 而且会让界面先闪一帧旧值。React 文档对「props 变化要重置 state」推荐的正是这种写法。
+  const [submitted, setSubmitted] = useState(false);
+  const original = toDraft(baseline);
+  const edits = Object.entries(draft).filter(([key, value]) => original[key as keyof Draft] !== value);
+  const dirty = edits.length > 0;
+  const directoryPending = instanceLocked && draft.gameDir !== original.gameDir;
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+
+  // 版本等外部数据刷新时只覆盖未编辑的字段。保存成功后使用后端规范化的值。
+  if (submitted && error) setSubmitted(false);
   if (baseline !== settings) {
     setBaseline(settings);
-    setDraft(toDraft(settings));
+    if (baseline.activeInstance !== settings.activeInstance) {
+      resetDraft();
+      setNewInstance("");
+      setRenaming(null);
+      setConfirmingDelete(null);
+    } else if (submitted && !error) {
+      resetDraft();
+    } else {
+      setDraft({ ...toDraft(settings), ...Object.fromEntries(edits) });
+      if (renaming && !settings.instances.some((instance) => instance.name === renaming)) setRenaming(null);
+    }
   }
-
-  const dirty =
-    draft.gameDir !== configuredDir(settings) ||
-    draft.playerName !== settings.playerName ||
-    draft.memory !== (settings.memoryMb === null ? "" : String(settings.memoryMb)) ||
-    draft.javaPath !== (settings.javaPath ?? "") ||
-    draft.downloadSource !== settings.downloadSource ||
-    draft.installerProxy !== (settings.installerProxy ?? "");
 
   const [minMemory, maxMemory] = settings.memoryRange;
 
@@ -120,6 +132,35 @@ export function SettingsPanel({
   // 未指定时滑块停在 2 GB——只是显示位置，不代表已保存的值。
   const memoryDefault = draft.memory === "";
   const memoryValue = memoryDefault ? MEMORY_FALLBACK : Number(draft.memory);
+
+  function resetDraft() {
+    setSubmitted(false);
+    setDraft(toDraft(settings));
+    setLocalError(null);
+    setCancelled(null);
+  }
+
+  function createInstance() {
+    const name = newInstance.trim();
+    if (name) onCreateInstance(name);
+  }
+
+  function renameInstance() {
+    const name = renameValue.trim();
+    if (renaming && name && name !== renaming) onRenameInstance(renaming, name);
+  }
+
+  function handleNameKey(event: KeyboardEvent<HTMLInputElement>, action: "rename" | "create") {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (action === "rename") renameInstance();
+      else createInstance();
+    } else if (event.key === "Escape") {
+      if (action === "rename") setRenaming(null);
+      else setNewInstance("");
+    }
+  }
 
   function submit() {
     setLocalError(null);
@@ -144,6 +185,7 @@ export function SettingsPanel({
       return;
     }
 
+    setSubmitted(true);
     onSave({
       gameDir: draft.gameDir?.trim() || null,
       playerName: draft.playerName.trim(),
@@ -154,27 +196,33 @@ export function SettingsPanel({
     });
   }
 
-  async function pickDirectory() {
-    const picked = await open({ directory: true, multiple: false, title: "选择游戏目录" });
-    if (typeof picked === "string") {
-      setDraft((current) => ({ ...current, gameDir: picked }));
-    }
-  }
-
-  async function pickJava() {
+  async function pickPath(field: "gameDir" | "javaPath") {
+    const directory = field === "gameDir";
+    const label = directory ? "游戏目录" : " Java 可执行文件";
+    setLocalError(null);
+    setCancelled(null);
     try {
       // Linux / macOS 的 bin/java 没有扩展名，不能只显示 .exe。
-      const picked = await open({ multiple: false, title: "选择 Java 可执行文件" });
+      const picked = await open({ directory, multiple: false, title: `选择${label}` });
       if (typeof picked === "string") {
-        setLocalError(null);
-        setDraft((current) => ({ ...current, javaPath: picked }));
+        setDraft((current) => ({ ...current, [field]: picked }));
+      } else {
+        setCancelled(field);
       }
     } catch (reason) {
-      setLocalError(`无法选择 Java 文件：${String(reason)}`);
+      setLocalError(`无法选择${label}：${String(reason)}`);
     }
   }
 
-  const message = localError ?? error;
+  const message = localError ?? error ?? (directoryPending ? "实例正在使用中，结束后再保存目录更改" : null);
+  const fields = useRef<HTMLFieldSetElement>(null);
+  // 用户可能正在窗口下沿打字，保存条出现时要让焦点仍在可见区域内。
+  useLayoutEffect(() => {
+    const active = document.activeElement;
+    if ((dirty || message) && active instanceof HTMLElement && fields.current?.contains(active)) {
+      active.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [dirty, message]);
 
   return (
     <section
@@ -184,37 +232,24 @@ export function SettingsPanel({
           : "rounded-lg border border-[var(--color-border-subtle)] bg-[var(--color-surface-raised)] px-4 py-3"
       }
     >
-      {!embedded && (
-        <div className="mb-3 flex items-center justify-between">
-          <h2 className="text-[14px] font-medium">设置</h2>
-          <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setDraft(toDraft(settings))}
-            disabled={!dirty || saving}
-            className="rounded border border-[var(--color-border-subtle)] px-3.5 py-2 text-[13px] hover:bg-[var(--color-accent-soft)] disabled:opacity-40"
-          >
-            撤销
-          </button>
-          <button
-            type="button"
-            onClick={submit}
-            disabled={!dirty || saving}
-            className="rounded bg-[var(--color-accent)] px-3.5 py-2 text-[13px] font-medium text-white hover:opacity-90 disabled:opacity-40"
-          >
-            {saving ? "保存中…" : "保存"}
-          </button>
-          </div>
-        </div>
-      )}
+      {!embedded && <h2 className="mb-3 text-[16px] font-semibold">设置</h2>}
 
-      <div className="grid grid-cols-1 gap-x-4 gap-y-3 text-[13px] lg:grid-cols-2">
+      <fieldset
+        ref={fields}
+        disabled={saving}
+        onChangeCapture={() => {
+          setLocalError(null);
+          setCancelled(null);
+        }}
+        className="grid min-w-0 grid-cols-1 gap-y-3 text-[13px] [&_:is(input,button,select,a)]:scroll-mb-24"
+      >
         <GroupHeading
           title="实例"
-          hint={instanceLocked ? "实例正在使用中，暂时无法更改实例或游戏目录" : "每个实例是一套独立的游戏目录"}
+          hint={instanceLocked
+            ? "实例正在使用中，暂时无法更改实例或游戏目录"
+            : dirty ? "请先保存或撤销更改，再管理实例" : "每个实例都有独立的游戏目录"}
         />
-        {/* 实例 */}
-        <fieldset disabled={instanceLocked || saving} className="min-w-0 lg:col-span-2">
+        <fieldset disabled={instanceLocked || dirty} className="min-w-0">
           {/* 用发丝环代替 border：外面已经有一层卡片，再套一层粗边框是重复的视觉分隔。 */}
           <ul className="divide-y divide-[var(--color-border-subtle)] rounded-lg bg-[var(--color-surface)] ring-1 ring-inset ring-[var(--color-border-subtle)]">
             {settings.instances.map((instance) => (
@@ -222,7 +257,9 @@ export function SettingsPanel({
                 {renaming === instance.name ? (
                   <>
                     <input
+                      autoFocus
                       value={renameValue}
+                      onKeyDown={(event) => handleNameKey(event, "rename")}
                       onChange={(event) => setRenameValue(event.target.value)}
                       aria-label="重命名后的实例名"
                       spellCheck={false}
@@ -230,11 +267,8 @@ export function SettingsPanel({
                     />
                     <button
                       type="button"
-                      onClick={() => {
-                        onRenameInstance(instance.name, renameValue);
-                        setRenaming(null);
-                      }}
-                      disabled={saving || renameValue.trim() === ""}
+                      onClick={renameInstance}
+                      disabled={!renameValue.trim() || renameValue.trim() === instance.name}
                       className="shrink-0 rounded px-2 py-1 text-[12px] text-[var(--color-accent-text)] hover:bg-[var(--color-accent-soft)] disabled:opacity-40"
                     >
                       确定
@@ -249,13 +283,15 @@ export function SettingsPanel({
                   </>
                 ) : confirmingDelete === instance.name ? (
                   <>
-                    <span className="min-w-0 flex-1 text-[12px] leading-snug text-[var(--color-text-secondary)]">
+                    <span className="min-w-0 flex-1 break-all text-[13px] leading-snug text-[var(--color-text-secondary)]">
                       移除「{instance.name}」？
-                      <span className="mt-0.5 block truncate font-mono text-[11px] text-[var(--color-text-muted)]">
+                      <span title={instance.gameDir} className="mt-0.5 block truncate font-mono text-[12px] text-[var(--color-text-muted)]">
                         {instance.gameDir}
                       </span>
-                      {!instance.canDeleteFiles && (
-                        <span className="mt-1 block text-[11px]">
+                      {instance.canDeleteFiles ? (
+                        <span className="mt-1 block text-[12px] text-[var(--color-danger)]">删除文件夹会清除存档和模组，无法恢复。</span>
+                      ) : (
+                        <span className="mt-1 block text-[12px]">
                           仅允许删除启动器创建的独立目录，此处将保留全部文件。
                         </span>
                       )}
@@ -288,6 +324,7 @@ export function SettingsPanel({
                     )}
                     <button
                       type="button"
+                      autoFocus
                       onClick={() => setConfirmingDelete(null)}
                       className="shrink-0 rounded px-2 py-1 text-[12px] text-[var(--color-text-muted)] hover:bg-[var(--color-surface-hover)]"
                     >
@@ -298,6 +335,7 @@ export function SettingsPanel({
                   <>
                     <button
                       type="button"
+                      title={instance.name}
                       onClick={() => onSwitchInstance(instance.name)}
                       disabled={instance.active || saving}
                       className="min-w-0 flex-1 text-left disabled:cursor-default"
@@ -312,13 +350,14 @@ export function SettingsPanel({
                           </span>
                         )}
                       </span>
-                      <span className="mt-0.5 block truncate font-mono text-[11px] text-[var(--color-text-muted)]">
+                      <span title={instance.gameDir} className="mt-0.5 block truncate font-mono text-[12px] text-[var(--color-text-muted)]">
                         {instance.gameDir}
                       </span>
                     </button>
                     <button
                       type="button"
                       onClick={() => {
+                        setConfirmingDelete(null);
                         setRenaming(instance.name);
                         setRenameValue(instance.name);
                       }}
@@ -329,7 +368,10 @@ export function SettingsPanel({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setConfirmingDelete(instance.name)}
+                      onClick={() => {
+                        setRenaming(null);
+                        setConfirmingDelete(instance.name);
+                      }}
                       disabled={saving || settings.instances.length <= 1}
                       title={
                         settings.instances.length <= 1
@@ -349,6 +391,7 @@ export function SettingsPanel({
           <div className="mt-2 flex gap-2">
             <input
               value={newInstance}
+              onKeyDown={(event) => handleNameKey(event, "create")}
               onChange={(event) => setNewInstance(event.target.value)}
               placeholder="新实例名，如「整合包」"
               aria-label="新实例名"
@@ -357,10 +400,7 @@ export function SettingsPanel({
             />
             <button
               type="button"
-              onClick={() => {
-                onCreateInstance(newInstance.trim());
-                setNewInstance("");
-              }}
+              onClick={createInstance}
               disabled={saving || newInstance.trim() === ""}
               className="shrink-0 rounded border border-[var(--color-border-subtle)] px-3 py-1.5 hover:bg-[var(--color-accent-soft)] disabled:opacity-40"
             >
@@ -368,14 +408,13 @@ export function SettingsPanel({
             </button>
           </div>
           <p className="mt-1 text-[12px] text-[var(--color-text-muted)]">
-            新建的实例默认落在 <span className="font-mono">instances/&lt;名字&gt;</span>，
-            创建后可以在下面改目录。
+            新实例默认保存在 <span className="font-mono">instances/&lt;名字&gt;</span>，创建后可更改目录。
           </p>
         </fieldset>
 
         <GroupHeading title="存储位置" hint="版本、模组、存档都在这里" />
         {/* 游戏目录 */}
-        <fieldset disabled={instanceLocked || saving} className="min-w-0 lg:col-span-2">
+        <fieldset disabled={instanceLocked} className="min-w-0">
           <label htmlFor="game-dir" className="flex items-center gap-2 text-[var(--color-text-secondary)]">
             游戏目录
             {draft.gameDir && (
@@ -387,6 +426,7 @@ export function SettingsPanel({
           <div className="mt-1 flex gap-2">
             <input
               id="game-dir"
+              title={draft.gameDir ?? settings.defaultGameDir}
               value={draft.gameDir ?? settings.defaultGameDir}
               onChange={(event) => setDraft((c) => ({ ...c, gameDir: event.target.value }))}
               spellCheck={false}
@@ -394,19 +434,27 @@ export function SettingsPanel({
             />
             <button
               type="button"
-              onClick={() => void pickDirectory()}
+              onClick={() => void pickPath("gameDir")}
               className="shrink-0 rounded border border-[var(--color-border-subtle)] px-3 py-1.5 hover:bg-[var(--color-accent-soft)]"
             >
               更改…
             </button>
             <button
               type="button"
-              onClick={() => setDraft((c) => ({ ...c, gameDir: null }))}
+              onClick={() => {
+                setCancelled(null);
+                setLocalError(null);
+                setDraft((c) => ({ ...c, gameDir: null }));
+              }}
               className="shrink-0 rounded border border-[var(--color-border-subtle)] px-3 py-1.5 hover:bg-[var(--color-accent-soft)]"
             >
               恢复默认
             </button>
           </div>
+          {cancelled === "gameDir" && <p role="status" className="mt-1 text-[12px] text-[var(--color-text-secondary)]">已取消选择，游戏目录未变更。</p>}
+          {settings.fallbackReason && (
+            <p className="mt-2 break-all text-[13px] text-[var(--color-warning)]">{settings.fallbackReason}</p>
+          )}
         </fieldset>
 
         <GroupHeading title="账户与内存" hint="离线账户名与 JVM 堆上限" />
@@ -420,6 +468,7 @@ export function SettingsPanel({
           </label>
           <input
             id="player-name"
+            aria-invalid={!!localError && !draft.playerName.trim()}
             value={draft.playerName}
             onChange={(event) => setDraft((c) => ({ ...c, playerName: event.target.value }))}
             className="mt-1 w-full rounded border border-[var(--color-border-subtle)] bg-[var(--color-surface)] px-2.5 py-2 text-[13px]"
@@ -427,7 +476,7 @@ export function SettingsPanel({
         </div>
 
         {/* 内存 */}
-        <div className="lg:col-span-2">
+        <div className="min-w-0">
           <div className="flex items-baseline justify-between gap-3">
             <label htmlFor="memory" className="text-[var(--color-text-secondary)]">
               最大内存
@@ -457,6 +506,7 @@ export function SettingsPanel({
           </div>
           <input
             id="memory"
+            aria-valuetext={memoryDefault ? "官方默认" : `${memoryValue} MB`}
             type="range"
             min={minMemory}
             max={maxMemory}
@@ -473,7 +523,7 @@ export function SettingsPanel({
         </div>
 
         <GroupHeading title="下载" hint="适用于游戏文件和部分加载器资源，不影响微软登录和 Modrinth" />
-        <div className="lg:col-span-2">
+        <div className="min-w-0">
           <DownloadSourcePicker
             source={draft.downloadSource}
             onChange={(downloadSource) => setDraft((current) => ({ ...current, downloadSource }))}
@@ -502,13 +552,14 @@ export function SettingsPanel({
 
         <GroupHeading title="Java" hint="用于启动游戏和安装 Forge / NeoForge" />
         {/* Java */}
-        <div className="lg:col-span-2">
+        <div className="min-w-0">
           <label htmlFor="java" className="text-[var(--color-text-secondary)]">
             Java 运行时
           </label>
           <div className="mt-1 flex gap-2">
             <select
               id="java"
+              title={draft.javaPath || undefined}
               value={draft.javaPath}
               onChange={(event) => setDraft((c) => ({ ...c, javaPath: event.target.value }))}
               className="min-w-0 flex-1 rounded border border-[var(--color-border-subtle)] bg-[var(--color-surface)] px-2.5 py-2 text-[13px]"
@@ -533,25 +584,32 @@ export function SettingsPanel({
             <button
               type="button"
               aria-label="浏览 Java 可执行文件"
-              onClick={() => void pickJava()}
+              onClick={() => void pickPath("javaPath")}
               className="shrink-0 rounded border border-[var(--color-border-subtle)] px-3 py-1.5 hover:bg-[var(--color-accent-soft)]"
             >
               浏览…
             </button>
           </div>
+          {cancelled === "javaPath" && <p role="status" className="mt-1 text-[12px] text-[var(--color-text-secondary)]">已取消选择，Java 运行时未变更。</p>}
         </div>
-      </div>
+      </fieldset>
 
-      {settings.fallbackReason && (
-        <p className="mt-2 text-[12px] text-amber-400">⚠ {settings.fallbackReason}</p>
-      )}
-      {message && <p className="mt-2 text-[12px] text-red-400">{message}</p>}
-
-      {embedded && (
-        <div className="mt-4 flex items-center justify-end gap-2 border-t border-[var(--color-border-subtle)] pt-3">
+      <div
+        className={`${dirty || message ? "sticky bottom-0 z-10" : ""} ${embedded ? "-mx-5 px-5" : "-mx-4 px-4"} mt-4 flex items-center gap-2 border-t border-[var(--color-border-strong)] bg-[var(--color-surface-raised)] pt-3 pb-2 text-[13px]`}
+      >
+        {message ? (
+          <p role="alert" className="max-h-16 min-w-0 flex-1 select-text overflow-y-auto break-all text-[var(--color-danger)]">
+            {message}
+          </p>
+        ) : (
+          <span className="flex-1 text-[var(--color-text-secondary)]">
+            {dirty && !saving && <span role="status">有未保存的更改</span>}
+          </span>
+        )}
+        <div className="flex shrink-0 gap-2">
           <button
             type="button"
-            onClick={() => setDraft(toDraft(settings))}
+            onClick={resetDraft}
             disabled={!dirty || saving}
             className="rounded border border-[var(--color-border-subtle)] px-3.5 py-2 text-[13px] hover:bg-[var(--color-accent-soft)] disabled:opacity-40"
           >
@@ -560,13 +618,13 @@ export function SettingsPanel({
           <button
             type="button"
             onClick={submit}
-            disabled={!dirty || saving}
+            disabled={!dirty || saving || directoryPending}
             className="rounded bg-[var(--color-accent)] px-3.5 py-2 text-[13px] font-medium text-white hover:opacity-90 disabled:opacity-40"
           >
             {saving ? "保存中…" : "保存"}
           </button>
         </div>
-      )}
+      </div>
     </section>
   );
 }
@@ -653,17 +711,11 @@ function DownloadSourcePicker({
   );
 }
 
-/**
- * 设置页的分组标题。
- *
- * 用「一条发丝线 + 小字标签」分隔，而不是给每一组套一个带边框的盒子——
- * 整页本来就有一层卡片，再叠几层框，视觉上全是横线，反而看不出分组。
- */
 function GroupHeading({ title, hint }: { title: string; hint?: string }) {
   return (
-    <div className="mt-3 flex items-baseline gap-2 border-t border-[var(--color-border-subtle)] pt-3 first:mt-0 first:border-0 first:pt-0 lg:col-span-2">
-      <h3 className="text-[12px] font-medium text-[var(--color-text-secondary)]">{title}</h3>
-      {hint && <span className="text-[11px] text-[var(--color-text-muted)]">{hint}</span>}
+    <div className="mt-3 flex items-baseline gap-2.5 border-t border-[var(--color-border-subtle)] pt-3 first:mt-0 first:border-0 first:pt-0">
+      <h3 className="shrink-0 text-[15px] font-semibold text-[var(--color-text-primary)]">{title}</h3>
+      {hint && <span className="text-[12px] leading-relaxed text-[var(--color-text-secondary)]">{hint}</span>}
     </div>
   );
 }

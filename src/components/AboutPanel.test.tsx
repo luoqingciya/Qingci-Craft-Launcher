@@ -101,28 +101,33 @@ describe("AboutPanel 更新区", () => {
     expect(screen.getByText("正在下载更新 42%")).toBeInTheDocument();
   });
 
-  it("装完时说明应用会自动重启", () => {
-    // 否则用户看到程序自己关掉，会以为崩了。
+  it("下载完成时显示安装中，不提前宣布成功", () => {
     renderPanel({
       kind: "installing",
       info: { version: "0.1.1", notes: null },
       percent: 100,
     });
 
-    expect(screen.getByText(/应用会自动重启/)).toBeInTheDocument();
+    expect(screen.getByText(/正在安装更新/)).toBeInTheDocument();
+  });
+
+  it("安装成功后提示重启生效", () => {
+    renderPanel({ kind: "installed" });
+    expect(screen.getByText(/重新启动应用后生效/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "检查更新" })).toBeNull();
   });
 
   it("失败的检查显示原因并可重试", async () => {
     const { onCheck } = renderPanel({ kind: "error", message: "网络不可达" });
 
-    expect(screen.getByText("网络不可达")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("网络不可达");
     await userEvent.click(screen.getByRole("button", { name: "重试" }));
 
     expect(onCheck).toHaveBeenCalled();
   });
 
   it("不支持的平台不给检查按钮，只引导去下载页", () => {
-    // Linux 的安装包不在更新服务器上，给一个「点了就报错」的按钮是最差的选择。
+    // 无桌面运行时的环境只提供手动下载。
     renderPanel({ kind: "unsupported" });
 
     expect(screen.getByText("当前平台不支持自动更新")).toBeInTheDocument();
@@ -147,6 +152,7 @@ describe("AboutPanel 运行环境", () => {
     renderPanel({ kind: "idle" }, { runtime: null });
 
     expect(screen.getByText("运行环境读取失败")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "复制" })).toBeDisabled();
   });
 
   it("复制的是多行诊断文本", async () => {

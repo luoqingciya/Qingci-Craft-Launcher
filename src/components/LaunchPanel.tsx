@@ -28,6 +28,7 @@ export function LaunchPanel({
   hasLoader,
   busy,
   status,
+  settingsDirty,
   selectionLocked,
   onPickVersion,
   onPickLoader,
@@ -62,6 +63,7 @@ export function LaunchPanel({
   hasLoader: boolean;
   busy: boolean;
   status: GameStatus;
+  settingsDirty: boolean;
   selectionLocked: boolean;
   onPickVersion: () => void;
   onPickLoader: () => void;
@@ -90,9 +92,10 @@ export function LaunchPanel({
   const [creatingInstance, setCreatingInstance] = useState(false);
   const [newInstanceName, setNewInstanceName] = useState("");
 
+  const instanceLocked = selectionLocked || settingsDirty;
   function submitInstance() {
     const name = newInstanceName.trim();
-    if (!name || selectionLocked) {
+    if (!name || instanceLocked) {
       return;
     }
     // 成功切换后由父组件按实例名重建，失败时保留输入便于修改。
@@ -170,7 +173,7 @@ export function LaunchPanel({
               <input
                 autoFocus
                 value={newInstanceName}
-                disabled={selectionLocked}
+                disabled={instanceLocked}
                 onChange={(event) => setNewInstanceName(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -188,7 +191,7 @@ export function LaunchPanel({
               <button
                 type="button"
                 onClick={submitInstance}
-                disabled={selectionLocked || !newInstanceName.trim()}
+                disabled={instanceLocked || !newInstanceName.trim()}
                 className="rounded-lg px-2 py-1.5 text-[13px] text-[var(--color-accent-text)] transition-colors hover:bg-[var(--color-surface-hover)] disabled:opacity-50"
               >
                 创建
@@ -209,7 +212,7 @@ export function LaunchPanel({
                     title={activeInstance}
                     value={activeInstance}
                     onChange={(event) => onSwitchInstance(event.target.value)}
-                    disabled={selectionLocked}
+                    disabled={instanceLocked}
                     aria-label="切换实例"
                     className="max-w-[150px] appearance-none rounded-lg bg-[var(--color-surface)] py-1.5 pl-2.5 pr-7 text-[13px] text-[var(--color-text-primary)] ring-1 ring-inset ring-[var(--color-border-subtle)] transition-colors hover:ring-[var(--color-border-strong)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] disabled:opacity-60"
                   >
@@ -229,7 +232,7 @@ export function LaunchPanel({
               <button
                 type="button"
                 onClick={() => setCreatingInstance(true)}
-                disabled={selectionLocked}
+                disabled={instanceLocked}
                 aria-label="新建实例"
                 title="新建实例"
                 className="rounded-lg bg-[var(--color-accent-soft)] px-2.5 py-1.5 text-[13px] font-medium text-[var(--color-accent-text)] transition-colors hover:ring-1 disabled:opacity-60"
