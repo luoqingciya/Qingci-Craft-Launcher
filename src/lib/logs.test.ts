@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   MAX_LINES,
-  appendLog,
+  appendLogs,
   explainNoise,
   filterLogs,
   levelOf,
@@ -22,9 +22,9 @@ function line(id: number): LogEntry {
   return { id, stream: "stdout", text: `第 ${id} 行` };
 }
 
-describe("appendLog", () => {
+describe("appendLogs", () => {
   it("按顺序追加", () => {
-    const result = appendLog([line(1)], line(2));
+    const result = appendLogs([line(1)], [line(2)]);
     expect(result.map((entry) => entry.id)).toEqual([1, 2]);
   });
 
@@ -33,7 +33,7 @@ describe("appendLog", () => {
     const original: LogEntry[] = [line(1)];
     const snapshot = [...original];
 
-    appendLog(original, line(2));
+    appendLogs(original, [line(2)]);
 
     expect(original).toEqual(snapshot);
   });
@@ -41,20 +41,33 @@ describe("appendLog", () => {
   it("超过上限时保留最近的若干行", () => {
     const lines = Array.from({ length: 5 }, (_, index) => line(index + 1));
 
-    const result = appendLog(lines, line(6), 3);
+    const result = appendLogs(lines, [line(6)], 3);
 
     expect(result.map((entry) => entry.id)).toEqual([4, 5, 6]);
   });
 
+  it("跨批次截断，保留原有行的引用且不改动新批次", () => {
+    const kept = line(2);
+    const batch = [line(3), line(4)];
+    const result = appendLogs([line(1), kept], batch, 3);
+    expect(result).toEqual([kept, ...batch]);
+    expect(result[0]).toBe(kept);
+    expect(batch).toEqual([line(3), line(4)]);
+  });
+
+  it("单批超过上限时只保留这一批的末尾", () => {
+    expect(appendLogs([line(1)], [line(2), line(3), line(4)], 2)).toEqual([line(3), line(4)]);
+  });
+
   it("上限为 0 时不保留任何行", () => {
-    expect(appendLog([line(1)], line(2), 0)).toEqual([]);
+    expect(appendLogs([line(1)], [line(2)], 0)).toEqual([]);
   });
 
   it("默认上限足够大，正常会话不会被截断", () => {
     expect(MAX_LINES).toBeGreaterThanOrEqual(1000);
 
     const lines = Array.from({ length: 10 }, (_, index) => line(index));
-    expect(appendLog(lines, line(99))).toHaveLength(11);
+    expect(appendLogs(lines, [line(99)])).toHaveLength(11);
   });
 });
 

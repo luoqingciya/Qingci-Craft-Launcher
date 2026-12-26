@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // 附加条款（第 7 条）：见 ADDITIONAL-TERMS.md
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import {
@@ -27,7 +27,6 @@ import {
   type RuntimeInfo,
   saveSettings,
   stopGame,
-  type CrashReport,
   type GameExitEvent,
   type GameLogEvent,
   type GameStatus,
@@ -39,9 +38,8 @@ import {
   type SettingsView,
 } from "./api";
 import { LauncherView, type VersionsState } from "./components/LauncherView";
-import { summarizeCrash } from "./lib/crash";
 import { isLoaderVersionRejected, parseLoaderKind } from "./lib/loader";
-import { appendLog, type LogEntry, type LogStreamKind } from "./lib/logs";
+import { useGameLogs } from "./lib/useGameLogs";
 import { useAccount } from "./lib/useAccount";
 import { useUpdate } from "./lib/useUpdate";
 
@@ -87,13 +85,9 @@ export default function App() {
   }, []);
 
   const [status, setStatus] = useState<GameStatus>({ running: false, version: null });
-  const [logs, setLogs] = useState<LogEntry[]>([]);
-  // 上次退出码：null 表示被用户终止，0 表示正常退出。
-  const [exitCode, setExitCode] = useState<number | null | undefined>(undefined);
-  // 这一局的崩溃报告（游戏自己写的）。与退出码同生命周期。
-  const [crashReport, setCrashReport] = useState<CrashReport | null>(null);
-  const [crashDismissed, setCrashDismissed] = useState(false);
-  const logId = useRef(0);
+  // 进程可能在启动命令返回前就退出。旧的异步响应不能覆盖较新的状态。
+  const gameRevision = useRef(0);
+  const { logs, crash, pushLog, beginSection, finishGame, clearLogs, dismissCrash } = useGameLogs();
 
   // 更新：挂载时静默查一次，结果同时驱动「关于」标签上的提示点。
   const update = useUpdate();
@@ -116,14 +110,6 @@ export default function App() {
       });
   }, []);
 
-  const pushLog = useCallback((entry: { stream: LogStreamKind; text: string }) => {
-    logId.current += 1;
-    const line: LogEntry = { ...entry, id: logId.current };
-    setLogs((previous) => appendLog(previous, line));
-  }, []);
-
-  // 否则换了版本后还会用上一个版本的加载器 id 去启动。
-  //
   // 刻意不用 useEffect：重置状态与发起请求都是由「用户点了某个版本」这一个事件引起的，
   // 放进 effect 会多一轮渲染，而且 effect 里同步 setState 本身就是反模式（lint 也会拦）。
   const loadLoaders = useCallback(async (id: string, kind: LoaderKind) => {
@@ -245,9 +231,10 @@ export default function App() {
         }
       });
 
+    const revision = gameRevision.current;
     gameStatus()
       .then((current) => {
-        if (!cancelled) {
+        if (!cancelled && revision === gameRevision.current) {
           setStatus(current);
         }
       })
@@ -284,20 +271,20 @@ export default function App() {
 
     register(
       listen<GameLogEvent>(GAME_LOG_EVENT, (event) => {
-        pushLog(event.payload);
+        if (!disposed) {
+          pushLog(event.payload);
+        }
       }),
     );
 
     register(
       listen<GameExitEvent>(GAME_EXIT_EVENT, (event) => {
+        if (disposed) {
+          return;
+        }
+        gameRevision.current++;
         setStatus({ running: false, version: null });
-        const { code, durationSecs, crashReport: report } = event.payload;
-        setExitCode(code);
-        setCrashReport(report);
-        pushLog({
-          stream: "system",
-          text: `—— 游戏退出（${code ?? "被终止"}），运行 ${durationSecs.toFixed(1)} 秒 ——`,
-        });
+        finishGame(event.payload);
       }),
     );
 
@@ -307,27 +294,25 @@ export default function App() {
         unlisten();
       });
     };
-  }, [pushLog]);
-
-  const crash = useMemo(() => {
-    if (exitCode === undefined || crashDismissed) {
-      return null;
-    }
-    return summarizeCrash(logs, exitCode, crashReport);
-  }, [logs, exitCode, crashReport, crashDismissed]);
+  }, [finishGame, pushLog]);
 
   const saveSettingsInput = useCallback(async (input: SettingsInput) => {
     setSavingSettings(true);
     setSettingsError(null);
     try {
-      setSettings(await saveSettings(input));
+      const saved = await saveSettings(input);
+      setSettings(saved);
+      if (saved.gameDir !== settings?.gameDir) {
+        beginSection(`实例「${saved.activeInstance}」已更改游戏目录`);
+        setError(null);
+      }
       showMessage("设置已保存");
     } catch (cause: unknown) {
       setSettingsError(String(cause));
     } finally {
       setSavingSettings(false);
     }
-  }, [showMessage]);
+  }, [showMessage, settings, beginSection]);
 
   /**
    * 重新数一遍当前实例的模组。
@@ -393,9 +378,11 @@ export default function App() {
         setLoaderKind(kind);
         setSelected(view.selectedVersion);
         setLoader(view.loaderVersion ?? "");
-        // 上一个实例的退出码与崩溃摘要不属于新实例，留着会让人以为新实例崩过。
-        setExitCode(null);
-        setCrashReport(null);
+        if (view.activeInstance !== settings?.activeInstance || view.gameDir !== settings?.gameDir) {
+          beginSection(`已切换到实例「${view.activeInstance}」`);
+          setError(null);
+          showMessage(null);
+        }
         if (view.selectedVersion) {
           void loadLoaders(view.selectedVersion, kind);
         } else {
@@ -416,7 +403,7 @@ export default function App() {
         setSavingSettings(false);
       }
     },
-    [loadLoaders, refreshModCount, reloadVersions, state.status]
+    [loadLoaders, refreshModCount, reloadVersions, beginSection, settings, showMessage, state.status]
   );
 
   const switchInstanceByName = useCallback(
@@ -512,22 +499,26 @@ export default function App() {
     setBusy(true);
     setError(null);
     showMessage(null);
-    setExitCode(undefined);
-    setCrashReport(null);
-    setCrashDismissed(false);
+    const revision = ++gameRevision.current;
+    beginSection(`准备启动实例「${settings?.activeInstance ?? "默认"}」 ${selected}`);
     // 启动前后端会补齐文件（幂等），有缺口时会发进度事件。
     // 先把上一次的进度清掉，结束时无论成败都清——否则那个「100%」的浮层会一直挂着。
     setProgress(null);
     try {
       await launchGame(selected, loader === "" ? null : loader, loaderKind);
-      setStatus({ running: true, version: selected });
+      if (revision === gameRevision.current) {
+        setStatus({ running: true, version: selected });
+      }
     } catch (cause: unknown) {
-      setError(String(cause));
+      if (revision === gameRevision.current) {
+        setError(String(cause));
+        pushLog({ stream: "system", text: `—— 启动失败：${String(cause)} ——` });
+      }
     } finally {
       setBusy(false);
       setProgress(null);
     }
-  }, [selected, loader, loaderKind, showMessage]);
+  }, [selected, loader, loaderKind, showMessage, beginSection, pushLog, settings?.activeInstance]);
 
   const stop = useCallback(async () => {
     setError(null);
@@ -562,7 +553,7 @@ export default function App() {
       status={status}
       logs={logs}
       crash={crash}
-      onDismissCrash={() => setCrashDismissed(true)}
+      onDismissCrash={dismissCrash}
       onDismissMessage={() => showMessage(null)}
       onDismissError={() => setError(null)}
       update={update.state}
@@ -588,7 +579,7 @@ export default function App() {
       onInstall={() => void install()}
       onLaunch={() => void launch()}
       onStop={() => void stop()}
-      onClearLogs={() => setLogs([])}
+      onClearLogs={clearLogs}
       onSaveSettings={(input) => void saveSettingsInput(input)}
       onRefreshJava={() => void refreshJava(true)}
       onSwitchInstance={switchInstanceByName}

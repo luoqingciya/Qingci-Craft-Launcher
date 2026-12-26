@@ -42,6 +42,15 @@ describe("summarizeCrash", () => {
     expect(summary?.headline).toContain("没有可识别的错误");
   });
 
+  it("本局报告只有 Description 没有堆栈时仍显示结论", () => {
+    const summary = summarizeCrash([], 1, {
+      path: "/game/crash-reports/crash.txt",
+      description: "Rendering overlay",
+      excerpt: [],
+    });
+    expect(summary?.headline).toContain("Rendering overlay");
+  });
+
   it("模组依赖缺失时优先给出模组相关行", () => {
     const summary = summarizeCrash(
       logs(
@@ -150,6 +159,11 @@ describe("summarizeCrash", () => {
 });
 
 describe("formatSummary", () => {
+  it("无可识别日志时复制摘要只写一次退出码", () => {
+    const summary = summarizeCrash([], 2);
+    expect(formatSummary(summary!)).toBe("游戏异常退出（退出码 2），日志里没有可识别的错误");
+  });
+
   it("拼出可复制的文本", () => {
     const text = formatSummary({
       exitCode: 1,

@@ -93,8 +93,7 @@ function isNoise(line: string): boolean {
  * 最权威的一手材料，但**不能只看它**：Fabric 的模组依赖冲突根本走不到写报告那一步，
  * 只在日志里留几行。所以两边都要用。
  *
- * 返回 `null` 表示「不是崩溃」：正常退出（0）、被用户终止（没有退出码），
- * 或者日志里确实没有任何值得说的错误。
+ * 正常退出（0）或被用户终止（没有退出码）时返回 `null`。
  */
 export function summarizeCrash(
   logs: readonly LogEntry[],
@@ -121,7 +120,7 @@ export function summarizeCrash(
   // 报告里的堆栈放最前面：那是游戏自己认定的现场。
   const lines = dedupe([...(report?.excerpt ?? []), ...chosen]).slice(0, MAX_LINES);
 
-  if (lines.length === 0) {
+  if (lines.length === 0 && !report?.description) {
     // 日志里没有任何可识别的原因，也要告诉用户「退出了」，并给出退出码。
     return {
       exitCode,
@@ -162,7 +161,8 @@ function dedupe(lines: string[]): string[] {
 
 /** 把摘要拼成可复制的文本。 */
 export function formatSummary(summary: CrashSummary): string {
-  const header = `${summary.headline}（退出码 ${summary.exitCode}）`;
+  const code = `（退出码 ${summary.exitCode}）`;
+  const header = summary.headline.includes(code) ? summary.headline : summary.headline + code;
   const parts = summary.lines.length === 0 ? [header] : [header, "", ...summary.lines];
   // 报告路径也带上：贴到论坛求助时，别人能直接指路去看完整内容。
   if (summary.reportPath) {
