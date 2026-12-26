@@ -103,6 +103,8 @@ fn 相似主机不会被误判() {
 
 #[test]
 fn 配置值可往返且无法识别时回落官方() {
+    assert_eq!(DownloadSource::default(), DownloadSource::Auto);
+    assert_eq!(DownloadSource::parse("auto").as_str(), "auto");
     assert_eq!(DownloadSource::parse("bmclapi"), DownloadSource::Bmclapi);
     assert_eq!(
         DownloadSource::parse(" official "),
@@ -135,11 +137,12 @@ fn 镜像启用时官方地址作为兜底排在后面() {
 }
 
 #[test]
-fn 官方源也带镜像兜底() {
-    // 反过来同样要回落：`meta.fabricmc.net` 在部分网络下根本连不通，
+fn 自动模式官方优先且仅官方模式不访问镜像() {
+    // 自动模式要回落：`meta.fabricmc.net` 在部分网络下根本连不通，
     // 只给官方地址等于把加载器安装卡死（用户实际遇到过）。
     let url = "https://meta.fabricmc.net/v2/versions/loader/26.2/0.20.1/profile/json";
-    let candidates = DownloadSource::Official.candidates(url);
+    assert_eq!(DownloadSource::Official.candidates(url), [url]);
+    let candidates = DownloadSource::Auto.candidates(url);
 
     assert_eq!(candidates.len(), 2, "官方优先 + 镜像兜底");
     assert_eq!(candidates[0], url, "首选必须是官方");
@@ -183,4 +186,11 @@ fn sha1_旁边的_jar_仍然走镜像() {
         "https://bmclapi2.bangbang93.com/maven/net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar"
     );
     assert_eq!(DownloadSource::Bmclapi.candidates(jar).len(), 2);
+}
+
+#[test]
+fn 严格模式不再请求缓存中写死的镜像入口() {
+    let url = "https://bmclapi2.bangbang93.com/assets/ab/abc";
+    assert!(DownloadSource::Official.candidates(url).is_empty());
+    assert_eq!(DownloadSource::Auto.candidates(url), [url]);
 }
