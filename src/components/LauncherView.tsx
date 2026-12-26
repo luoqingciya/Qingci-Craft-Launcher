@@ -26,6 +26,7 @@ const KIND_OPTIONS: { id: LoaderKind; label: string }[] = [
 ];
 import type { CrashSummary } from "../lib/crash";
 import type { LogEntry } from "../lib/logs";
+import { navigateTabs } from "../lib/navigateTabs";
 import { applyTheme, loadTheme, type Theme } from "../lib/theme";
 import type { LoginPhase } from "../lib/useAccount";
 import type { UpdateState } from "../lib/useUpdate";
@@ -48,11 +49,11 @@ export type VersionsState =
 /** 顶部分页。 */
 type Tab = "home" | "mods" | "settings" | "about";
 
-const TABS: { id: Tab; label: string }[] = [
-  { id: "home", label: "启动" },
-  { id: "mods", label: "模组" },
-  { id: "settings", label: "设置" },
-  { id: "about", label: "关于" },
+const TABS: { id: Tab; label: string; path: string }[] = [
+  { id: "home", label: "启动", path: "M6 4.5a1 1 0 0 1 1.5-.86l13 7.5a1 1 0 0 1 0 1.72l-13 7.5a1 1 0 0 1-1.5-.86Z" },
+  { id: "mods", label: "模组", path: "m12 2 9 5v10l-9 5-9-5V7Zm0 20V12m9-5-9 5-9-5m4.5-2.5 9 5" },
+  { id: "settings", label: "设置", path: "M3 7h3m6 0h9M3 17h9m6 0h3M6 7a3 3 0 1 0 6 0 3 3 0 1 0-6 0m6 10a3 3 0 1 0 6 0 3 3 0 1 0-6 0" },
+  { id: "about", label: "关于", path: "M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0m9-1h1v6m-1.5 0h3M12 7v.5" },
 ];
 
 /**
@@ -266,9 +267,12 @@ export function LauncherView({
     <div className="relative flex h-full flex-col bg-[var(--color-surface)]">
       {/* 顶栏保持中性：强调色只给按钮与选中态，整条铺色会显得廉价。 */}
       <header className="flex h-14 shrink-0 items-center gap-3 border-b border-[var(--color-border-subtle)] bg-[var(--color-surface-raised)] px-4">
-        <img src={iconUrl} alt="" className="h-8 w-8 rounded-lg" />
+        <div className="flex shrink-0 items-center gap-2 border-r border-[var(--color-border-subtle)] pr-5">
+          <img src={iconUrl} alt="" className="size-8 rounded-lg" />
+          <span className="text-[15px] font-semibold">清辞启动器</span>
+        </div>
 
-        <nav role="tablist" aria-label="主导航" className="ml-2 flex items-center gap-1">
+        <nav role="tablist" aria-label="主导航" onKeyDown={navigateTabs} className="flex shrink-0 items-center gap-1">
           {TABS.map((item) => {
             const active = tab === item.id;
             // 查到新版本时在「关于」上点一个提示点：自动检查不能是无声的，
@@ -279,14 +283,20 @@ export function LauncherView({
                 key={item.id}
                 type="button"
                 role="tab"
+                id={`tab-${item.id}`}
+                aria-controls={active ? `panel-${item.id}` : undefined}
+                tabIndex={active ? 0 : -1}
                 aria-selected={active}
                 onClick={() => setTab(item.id)}
-                className={`relative rounded-lg px-3.5 py-1.5 text-[14px] transition-colors ${
+                className={`relative flex items-center gap-2 rounded-lg px-3.5 py-2 text-[14px] transition-colors ${
                   active
                     ? "bg-[var(--color-accent-soft)] font-medium text-[var(--color-accent-text)]"
                     : "text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]"
                 }`}
               >
+                <svg aria-hidden className="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                  <path d={item.path} />
+                </svg>
                 {item.label}
                 {notice && (
                   <span
@@ -300,14 +310,14 @@ export function LauncherView({
           })}
         </nav>
 
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex min-w-0 items-center gap-2">
           <StatusChip running={running} version={status.version} />
           <button
             type="button"
             onClick={toggleTheme}
             aria-label={theme === "dark" ? "切换到浅色模式" : "切换到深色模式"}
             title={theme === "dark" ? "切换到浅色模式" : "切换到深色模式"}
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]"
           >
             {theme === "dark" ? <SunIcon /> : <MoonIcon />}
           </button>
@@ -315,9 +325,10 @@ export function LauncherView({
       </header>
 
       {tab === "home" && (
-        <div className="flex min-h-0 flex-1">
+        <div role="tabpanel" id="panel-home" aria-labelledby="tab-home" className="flex min-h-0 flex-1">
           <div className="w-[360px] shrink-0 border-r border-[var(--color-border-subtle)] p-4">
             <LaunchPanel
+              key={settings?.activeInstance}
               playerName={playerName}
               account={account}
               restoring={restoring}
@@ -347,8 +358,13 @@ export function LauncherView({
           </div>
 
           <div className="flex min-w-0 flex-1 flex-col bg-gradient-to-br from-[var(--color-canvas-from)] to-[var(--color-canvas-to)] p-4">
+            {!settings && settingsError && (
+              <p role="alert" className="mb-3 max-h-28 select-text overflow-y-auto text-[13px] text-[var(--color-danger)] [overflow-wrap:anywhere]">
+                读取设置失败：{settingsError}
+              </p>
+            )}
             {selected && versions.status === "failed" && (
-              <div className="mx-4 mb-2 flex items-center gap-3 text-[12px]">
+              <div className="mb-2 flex items-center gap-3 text-[12px]">
                 <p role="alert" className="min-w-0 flex-1 truncate text-[var(--color-text-secondary)]" title={versions.message}>
                   版本清单读取失败：{versions.message}
                 </p>
@@ -369,7 +385,7 @@ export function LauncherView({
 
       {/* 操作还在进行时保留模组页，切回后仍能看到进度，也不能重复提交。 */}
       {(tab === "mods" || modsBusy) && (
-        <div hidden={tab !== "mods"} className="min-h-0 flex-1 overflow-y-auto bg-gradient-to-br from-[var(--color-canvas-from)] to-[var(--color-canvas-to)]">
+        <div role="tabpanel" id="panel-mods" aria-labelledby="tab-mods" hidden={tab !== "mods"} className="min-h-0 flex-1 overflow-y-auto bg-gradient-to-br from-[var(--color-canvas-from)] to-[var(--color-canvas-to)]">
           {/* 切实例或加载器时同时清掉上一组搜索结果、依赖缓存和更新报告。 */}
           <ModsTab
             key={JSON.stringify([settings?.activeInstance, settings?.gameDir, selected, loaderKind, loader])}
@@ -383,7 +399,7 @@ export function LauncherView({
       )}
 
       {tab === "settings" && (
-        <div className="min-h-0 flex-1 overflow-y-auto bg-gradient-to-br from-[var(--color-canvas-from)] to-[var(--color-canvas-to)]">
+        <div role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" className="min-h-0 flex-1 overflow-y-auto bg-gradient-to-br from-[var(--color-canvas-from)] to-[var(--color-canvas-to)]">
           <div className="mx-auto w-full max-w-[680px] px-6 py-6">
             {settings ? (
               <div className="rounded-2xl bg-[var(--color-surface-raised)] p-5 ring-1 ring-inset ring-[var(--color-border-subtle)]">
@@ -412,7 +428,7 @@ export function LauncherView({
       )}
 
       {tab === "about" && (
-        <div className="min-h-0 flex-1 overflow-y-auto bg-gradient-to-br from-[var(--color-canvas-from)] to-[var(--color-canvas-to)]">
+        <div role="tabpanel" id="panel-about" aria-labelledby="tab-about" className="min-h-0 flex-1 overflow-y-auto bg-gradient-to-br from-[var(--color-canvas-from)] to-[var(--color-canvas-to)]">
           <AboutPanel
             runtime={runtime}
             update={update}
@@ -501,16 +517,18 @@ function StatusChip({ running, version }: { running: boolean; version: string | 
   return (
     <span
       role="status"
-      className="flex items-center gap-1.5 rounded-full bg-[var(--color-surface)] px-3 py-1 text-[12px] text-[var(--color-text-secondary)] ring-1 ring-inset ring-[var(--color-border-subtle)]"
+      className="flex min-w-0 items-center gap-1.5 rounded-full bg-[var(--color-surface)] px-3 py-1 text-[12px] text-[var(--color-text-secondary)] ring-1 ring-inset ring-[var(--color-border-subtle)]"
     >
       <span
-        className={`h-1.5 w-1.5 rounded-full ${
+        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
           running
             ? "bg-[var(--color-success)] shadow-[0_0_6px_var(--color-success)]"
             : "bg-[var(--color-text-muted)]"
         }`}
       />
-      {running ? (version ?? "运行中") : "未运行"}
+      <span className="truncate" title={running ? version ?? undefined : undefined}>
+        {running ? (version ?? "运行中") : "未运行"}
+      </span>
     </span>
   );
 }

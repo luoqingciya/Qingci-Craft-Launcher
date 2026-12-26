@@ -12,14 +12,7 @@ import {
   levelOf,
   type LogEntry,
   type LogLevel,
-  type LogStreamKind,
 } from "../lib/logs";
-
-const STREAM_STYLES: Record<LogStreamKind, string> = {
-  stdout: "text-[var(--color-text-primary)]",
-  stderr: "text-[var(--color-danger)]",
-  system: "text-[var(--color-accent-text)]",
-};
 
 /** 级别筛选的选项。`all` 不是 `LogLevel`，所以单独列出来。 */
 const FILTERS: { id: LogLevel | "all"; label: string }[] = [
@@ -43,7 +36,9 @@ export function LogPanel({ logs, onClear }: { logs: LogEntry[]; onClear: () => v
 
   const [level, setLevel] = useState<LogLevel | "all">("all");
   const [query, setQuery] = useState("");
-  const [copied, setCopied] = useState(false);
+  const [copyLabel, setCopyLabel] = useState("复制");
+  const copyTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(copyTimer.current), []);
 
   const visible = useMemo(() => filterLogs(logs, level, query), [logs, level, query]);
   const filtered = visible.length !== logs.length;
@@ -76,6 +71,12 @@ export function LogPanel({ logs, onClear }: { logs: LogEntry[]; onClear: () => v
     }
   }, [logs, visible]);
 
+  function resetFilters() {
+    setQuery("");
+    setLevel("all");
+    stick.current = true;
+  }
+
   function handleScroll() {
     const element = container.current;
     if (!element) {
@@ -88,16 +89,15 @@ export function LogPanel({ logs, onClear }: { logs: LogEntry[]; onClear: () => v
   async function copyVisible() {
     // 只复制**看得见的**行：筛出错误再复制，是排查时最常见的用法。
     const ok = await copyText(visible.map((log) => log.text).join("\n"));
-    if (ok) {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    }
+    window.clearTimeout(copyTimer.current);
+    setCopyLabel(ok ? "已复制" : "复制失败");
+    copyTimer.current = window.setTimeout(() => setCopyLabel("复制"), 2000);
   }
 
   return (
     <section className="flex min-h-0 flex-1 flex-col">
-      <div className="flex h-9 shrink-0 items-center justify-between gap-2 px-4">
-        <h2 className="text-[12px] font-medium uppercase tracking-wider text-[var(--color-text-secondary)]">
+      <div className="flex h-9 shrink-0 items-center justify-between gap-2 pb-2">
+        <h2 className="text-[16px] font-semibold">
           日志
         </h2>
         <div className="flex items-center gap-1">
@@ -109,9 +109,9 @@ export function LogPanel({ logs, onClear }: { logs: LogEntry[]; onClear: () => v
                 : `${logs.length} 行`}
           </span>
           <ToolButton onClick={() => void copyVisible()} disabled={visible.length === 0}>
-            {copied ? "已复制" : "复制"}
+            <span aria-live="polite">{copyLabel}</span>
           </ToolButton>
-          <ToolButton onClick={onClear} disabled={logs.length === 0}>
+          <ToolButton onClick={() => { resetFilters(); onClear(); }} disabled={logs.length === 0}>
             清空
           </ToolButton>
         </div>
@@ -119,7 +119,7 @@ export function LogPanel({ logs, onClear }: { logs: LogEntry[]; onClear: () => v
 
       {/* 筛选条只在有日志时出现：空面板上摆一排点不动的按钮只是噪音。 */}
       {logs.length > 0 && (
-        <div className="flex shrink-0 items-center gap-2 px-4 pb-2">
+        <div className="flex shrink-0 items-center gap-3 pb-3">
           <div role="group" aria-label="按级别筛选" className="flex items-center gap-0.5">
             {FILTERS.map((item) => {
               const active = level === item.id;
@@ -129,7 +129,7 @@ export function LogPanel({ logs, onClear }: { logs: LogEntry[]; onClear: () => v
                   type="button"
                   aria-pressed={active}
                   onClick={() => setLevel(item.id)}
-                  className={`rounded-md px-2 py-0.5 text-[12px] transition-colors ${
+                  className={`rounded-lg px-2.5 py-1.5 text-[13px] transition-colors ${
                     active
                       ? "bg-[var(--color-accent-soft)] font-medium text-[var(--color-accent-text)]"
                       : "text-[var(--color-text-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-secondary)]"
@@ -141,12 +141,13 @@ export function LogPanel({ logs, onClear }: { logs: LogEntry[]; onClear: () => v
             })}
           </div>
           <input
+            type="search"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder="筛选日志…"
             spellCheck={false}
             aria-label="筛选日志"
-            className="min-w-0 flex-1 rounded-md bg-[var(--color-surface-raised)] px-2 py-1 text-[12px] ring-1 ring-inset ring-[var(--color-border-subtle)] outline-none placeholder:text-[var(--color-text-muted)] focus:ring-[var(--color-accent)]"
+            className="min-w-0 flex-1 rounded-md bg-[var(--color-surface-raised)] px-3 py-1.5 text-[13px] ring-1 ring-inset ring-[var(--color-border-subtle)] outline-none placeholder:text-[var(--color-text-muted)] focus:ring-[var(--color-accent)]"
           />
         </div>
       )}
@@ -154,19 +155,29 @@ export function LogPanel({ logs, onClear }: { logs: LogEntry[]; onClear: () => v
       <div
         ref={container}
         role="log"
+        tabIndex={0}
         aria-live="polite"
         aria-label="游戏日志"
         onScroll={handleScroll}
-        className="mx-4 mb-4 min-h-0 flex-1 overflow-y-auto rounded-lg bg-[var(--color-log-surface)] px-3 py-2 ring-1 ring-inset ring-[var(--color-border-subtle)]"
+        className="min-h-0 flex-1 select-text overflow-y-auto rounded-xl bg-[var(--color-log-surface)] p-3 ring-1 ring-inset ring-[var(--color-border-subtle)]"
       >
         {logs.length === 0 ? (
-          <p className="text-[12px] text-[var(--color-text-muted)]">
+          <div className="flex min-h-full flex-col items-center justify-center gap-3 text-[13px] text-[var(--color-text-secondary)]">
+            <svg aria-hidden viewBox="0 0 32 32" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className="size-10 text-[var(--color-text-muted)]">
+              <rect x="2" y="5" width="28" height="22" rx="4" />
+              <path d="m8 12 4 4-4 4m8 0h6" />
+            </svg>
             启动游戏后，输出会实时显示在这里。
-          </p>
+          </div>
         ) : visible.length === 0 ? (
-          <p className="text-[12px] text-[var(--color-text-muted)]">没有符合条件的日志。</p>
+          <div className="flex min-h-full items-center justify-center gap-2 text-[13px] text-[var(--color-text-secondary)]">
+            <p>没有符合条件的日志。</p>
+            <button type="button" className="rounded px-2 py-1 text-[var(--color-accent-text)] hover:underline" onClick={resetFilters}>
+              重置筛选
+            </button>
+          </div>
         ) : (
-          <pre className="whitespace-pre-wrap break-all font-mono text-[12px] leading-[1.6]">
+          <pre className="whitespace-pre-wrap [overflow-wrap:anywhere] font-mono text-[12px] leading-[1.75]">
             {visible.map((log) => (
               <LogRow key={log.id} log={log} />
             ))}
@@ -181,23 +192,19 @@ export function LogPanel({ logs, onClear }: { logs: LogEntry[]; onClear: () => v
 const LogRow = memo(function LogRow({ log }: { log: LogEntry }) {
   // 已知无害的提示单独标一下：玩家看到 WARNING 会以为坏了。
   const noise = explainNoise(log.text);
+  const level = levelOf(log);
   return (
     <div
-      className={STREAM_STYLES[log.stream]}
-      // 警告行左侧加一道竖线，扫一眼就能定位，不必逐行读级别。
-      style={
-        levelOf(log) === "warn"
-          ? {
-              boxShadow: "inset 2px 0 0 var(--color-warning)",
-              paddingLeft: 6,
-            }
-          : undefined
-      }
+      className={level === "warn"
+        ? "border-l-2 border-[var(--color-warning)] pl-1.5 text-[var(--color-warning)]"
+        : level === "error" ? "text-[var(--color-danger)]"
+        : log.stream === "system" ? "text-[var(--color-accent-text)]"
+        : "text-[var(--color-text-primary)]"}
     >
       {noise && (
         <span
           title={noise}
-          className="mr-1.5 inline-block cursor-help rounded bg-[var(--color-surface-hover)] px-1 text-[10px] text-[var(--color-text-muted)] align-middle"
+          className="mr-1.5 inline-block cursor-help rounded bg-[var(--color-surface-hover)] px-1 text-[12px] text-[var(--color-text-muted)] align-middle"
         >
           可忽略
         </span>
@@ -222,7 +229,7 @@ function ToolButton({
       type="button"
       onClick={onClick}
       disabled={disabled}
-      className="rounded px-1.5 py-0.5 text-[12px] text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] disabled:opacity-30"
+      className="rounded-md px-2 py-1 text-[13px] text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] disabled:opacity-30"
     >
       {children}
     </button>

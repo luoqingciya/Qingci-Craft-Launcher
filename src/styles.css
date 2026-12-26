@@ -16,11 +16,12 @@
   --color-text-secondary: #94a3b3;
   /* 对比度：在卡片底色 #131b25 上 5.09:1，在 #0b1118 上 5.57:1（AA 要求 4.5）。
      原来用的 #66788a 只有 3.81:1，12px 的提示文字读起来发灰。 */
-  --color-text-muted: #7b8da1;
+  --color-text-muted: #899cb1;
   /* 强调色取自应用图标的青绿环，整体偏青蓝而不是纯绿。 */
   --color-accent: #0e7490;
   --color-accent-strong: #155e75;
-  --color-accent-soft: #0c2b36;
+  --color-accent-soft: #103341;
+  --color-accent-shadow: rgb(14 116 144 / 45%);
   /* 深色背景上的强调色文字必须更亮，否则对比度不够。 */
   --color-accent-text: #67e8f9;
   --color-success: #34d399;
@@ -51,13 +52,13 @@
   --color-text-muted: #5d6e79;
   --color-accent: #0f766e;
   --color-accent-strong: #115e59;
-  --color-accent-soft: #e0f2fe;
-  --color-accent-text: #0e7490;
+  --color-accent-soft: #dcf3ef;
+  --color-accent-text: #0e6761;
   /* 原来的 #0d9488 在白底上只有 3.74:1，作为「成功」文字色不达标；
      换成更绿的 #15803d（5.02:1），顺带和青绿强调色拉开区分。 */
   --color-success: #15803d;
-  --color-danger: #cf3b3b;
-  --color-warning: #b45309;
+  --color-danger: #b42330;
+  --color-warning: #984400;
   --color-accent-shadow: rgba(14, 116, 144, 0.35);
   --color-log-surface: #f2f6f6;
   --color-scrollbar: #c6d3d4;
@@ -87,6 +88,32 @@ body {
   transition:
     background-color 120ms ease,
     color 120ms ease;
+}
+
+button:enabled:not([aria-disabled="true"]), select:enabled, a[href] {
+  cursor: pointer;
+}
+
+:where(button, a, input, select, [tabindex]):focus-visible {
+  outline: 2px solid var(--color-accent-text);
+  outline-offset: 2px;
+}
+
+/* 最小窗口里优先压缩行距，内容仍放不下时仅让详情滚动。 */
+@media (max-height: 640px) {
+  .launch-details > :is(div, button):not(.h-px) {
+    padding-block: 6px;
+  }
+
+  .launch-details > div:first-child > span:first-child {
+    width: 40px;
+    height: 40px;
+    font-size: 18px;
+  }
+
+  .launch-details > p {
+    padding-bottom: 6px;
+  }
 }
 
 /* 滚动条：默认的亮色滚动条在深色界面上非常突兀，浅色模式下同理。 */
@@ -129,8 +156,9 @@ body {
 
 /* 系统设置里关了动画的用户，连这 160ms 也不要。 */
 @media (prefers-reduced-motion: reduce) {
-  .status-enter {
-    animation: none;
+  *, *::before, *::after {
+    animation-duration: 0s !important;
+    transition-duration: 0s !important;
   }
 }
 

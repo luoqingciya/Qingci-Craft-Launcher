@@ -138,6 +138,16 @@ describe("LogPanel 筛选与复制", () => {
     fireEvent.change(screen.getByLabelText("筛选日志"), { target: { value: "不存在的词" } });
 
     expect(screen.getByText("没有符合条件的日志。")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "重置筛选" }));
+    expect(screen.getByText("3 行")).toBeVisible();
+    expect(screen.getByLabelText("筛选日志")).toHaveValue("");
+  });
+
+  it("清空后新日志不继承上一次筛选", () => {
+    renderPanel(MIXED);
+    fireEvent.click(screen.getByRole("button", { name: "错误" }));
+    fireEvent.click(screen.getByRole("button", { name: "清空" }));
+    expect(screen.getByRole("button", { name: "全部" })).toHaveAttribute("aria-pressed", "true");
   });
 
   it("复制的是筛选后的内容，不是全部", async () => {

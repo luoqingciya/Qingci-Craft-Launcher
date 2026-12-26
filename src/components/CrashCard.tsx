@@ -56,7 +56,7 @@ export function CrashCard({
   }
 
   return (
-    <section className="mb-3 shrink-0 rounded-xl bg-[var(--color-danger)]/10 p-3.5 ring-1 ring-inset ring-[var(--color-danger)]/30">
+    <section className="mb-3 max-h-[42%] shrink-0 select-text overflow-y-auto [overflow-wrap:anywhere] rounded-xl bg-[var(--color-danger)]/10 p-3.5 ring-1 ring-inset ring-[var(--color-danger)]/30">
       <div className="flex items-start gap-3">
         <div className="min-w-0 flex-1">
           <h3 className="text-[13px] font-medium text-[var(--color-danger)]">
@@ -73,17 +73,17 @@ export function CrashCard({
           )}
 
           {summary.reportPath && (
-            <p className="mt-2 break-all text-[11px] text-[var(--color-text-muted)]">
+            <p className="mt-2 break-all text-[12px] text-[var(--color-text-muted)]">
               崩溃报告：{summary.reportPath}
             </p>
           )}
         </div>
 
-        <div className="flex shrink-0 flex-col items-end gap-1">
+        <div className="sticky top-0 flex shrink-0 flex-col items-end gap-1">
           <button
             type="button"
             onClick={() => void copy()}
-            className="rounded-md px-2 py-1 text-[11px] text-[var(--color-text-secondary)] ring-1 ring-inset ring-[var(--color-border-strong)] hover:bg-[var(--color-surface-hover)]"
+            className="rounded-md px-2 py-1 text-[12px] text-[var(--color-text-secondary)] ring-1 ring-inset ring-[var(--color-border-strong)] hover:bg-[var(--color-surface-hover)]"
           >
             {copied === "done" ? "已复制" : "复制摘要"}
           </button>
@@ -91,7 +91,7 @@ export function CrashCard({
             <button
               type="button"
               onClick={() => void reveal()}
-              className="rounded-md px-2 py-1 text-[11px] text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)]"
+              className="rounded-md px-2 py-1 text-[12px] text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)]"
             >
               打开报告
             </button>
@@ -99,7 +99,7 @@ export function CrashCard({
           <button
             type="button"
             onClick={onDismiss}
-            className="rounded-md px-2 py-1 text-[11px] text-[var(--color-text-muted)] hover:bg-[var(--color-surface-hover)]"
+            className="rounded-md px-2 py-1 text-[12px] text-[var(--color-text-muted)] hover:bg-[var(--color-surface-hover)]"
           >
             收起
           </button>
@@ -107,12 +107,12 @@ export function CrashCard({
       </div>
 
       {copied === "manual" && (
-        <p className="mt-2 text-[11px] text-[var(--color-text-muted)]">
+        <p className="mt-2 text-[12px] text-[var(--color-text-muted)]">
           已选中文本，按 Ctrl+C 复制。
         </p>
       )}
       {revealError && (
-        <p className="mt-2 text-[11px] text-[var(--color-danger)]">{revealError}</p>
+        <p className="mt-2 text-[12px] text-[var(--color-danger)]">{revealError}</p>
       )}
     </section>
   );
