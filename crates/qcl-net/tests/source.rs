@@ -194,3 +194,92 @@ fn 严格模式不再请求缓存中写死的镜像入口() {
     assert!(DownloadSource::Official.candidates(url).is_empty());
     assert_eq!(DownloadSource::Auto.candidates(url), [url]);
 }
+
+#[tokio::test]
+async fn 仅官方在失败时也不向镜像发送请求() {
+    use qcl_net::{DownloadError, HttpDownloader};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    let original = MockServer::start().await;
+    let mirror = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&original)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = HttpDownloader::with_source(dir.path(), DownloadSource::Official).unwrap();
+    let result: Result<(), DownloadError> = client
+        .fetch_text_pair_checked(&original.uri(), &mirror.uri(), |_, _| Ok(()))
+        .await;
+    assert!(result.is_err());
+    assert!(mirror.received_requests().await.unwrap().is_empty());
+    assert_eq!(client.source_usage().label(), None);
+}
+
+#[tokio::test]
+async fn 校验失败切换并短期记住同类资源的可用来源() {
+    use qcl_net::{DownloadError, HttpDownloader};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let server = MockServer::start().await;
+    let original = format!("{}/maven-metadata.xml", server.uri());
+    let mirror = format!("{}/mirror", server.uri());
+    Mock::given(path("/maven-metadata.xml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("bad data"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/mirror"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("valid"))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let client = HttpDownloader::new(dir.path()).unwrap();
+    for expected in ["内容校验失败", "首选源近期不可用"] {
+        let task = client.for_install();
+        task.fetch_text_pair_checked(&original, &mirror, |is_mirror, body| {
+            if body == "valid" && is_mirror {
+                Ok(())
+            } else {
+                Err(DownloadError::Checksum("bad data".to_owned()))
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(task.source_usage().label(), Some("bmclapi"));
+        assert_eq!(task.source_usage().fallback, Some(expected));
+    }
+    // 任务共享调序信息，但后台刷新和两个任务的下载来源独立。
+    assert_eq!(client.source_usage().label(), None);
+}
+
+#[tokio::test]
+async fn 镜像请求失败先切官方再考虑重试() {
+    use qcl_net::{DownloadError, HttpDownloader};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let server = MockServer::start().await;
+    let original = format!("{}/original", server.uri());
+    let mirror = format!("{}/mirror", server.uri());
+    Mock::given(path("/mirror"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/original"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = HttpDownloader::with_source(dir.path(), DownloadSource::Bmclapi).unwrap();
+    client
+        .fetch_text_pair_checked(&original, &mirror, |is_mirror, _| {
+            assert!(!is_mirror);
+            Ok::<_, DownloadError>(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(client.source_usage().label(), Some("official"));
+    assert_eq!(client.source_usage().fallback, Some("请求失败"));
+}
