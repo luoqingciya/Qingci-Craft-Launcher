@@ -32,11 +32,14 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use qcl_net::HttpDownloader;
+use qcl_net::{HttpDownloader, write_atomic};
 use serde::Deserialize;
 
-use crate::forge::{ForgeError, proxy_args, tail_lines, user_agent};
+use crate::forge::{ForgeError, java_version_hint, proxy_args, tail_lines, user_agent};
 use crate::forge_stage::{coordinate_path, read_install_profile, stage_prerequisites};
+use crate::manifest::{
+    VERSION_MANIFEST_URL, fetch_manifest_from, fetch_meta_raw, meta_path, resolve_version,
+};
 
 /// 客户端一侧的标识：`data` 的键名与 processor 的 `sides` 都用它。
 const SIDE_CLIENT: &str = "client";
@@ -208,6 +211,7 @@ pub async fn install_client(
                 &profile.minecraft,
                 SIDE_CLIENT,
                 Path::new(output),
+                VERSION_MANIFEST_URL,
             )
             .await?;
             report.steps.push(task);
@@ -548,8 +552,11 @@ async fn run_java(
     })?;
     let tail = tail_lines(&output);
     if !output.status.success() {
+        let hint = java_version_hint(java, &output.stdout, &output.stderr)
+            .map(|message| format!("{message}\n"))
+            .unwrap_or_default();
         return Err(ForgeError::Installer(format!(
-            "processor `{main}` 执行失败（退出码 {}）：\n{}",
+            "{hint}processor `{main}` 执行失败（退出码 {}）：\n{}",
             output
                 .status
                 .code()
@@ -574,6 +581,7 @@ fn join_paths(paths: &[PathBuf]) -> std::ffi::OsString {
 
 #[derive(Debug, Deserialize)]
 struct VanillaVersion {
+    id: String,
     #[serde(default)]
     downloads: BTreeMap<String, VanillaDownload>,
 }
@@ -595,39 +603,45 @@ async fn fetch_mojmaps(
     minecraft: &str,
     side: &str,
     output: &Path,
+    manifest_url: &str,
 ) -> Result<(), ForgeError> {
-    let version_json = game_dir
-        .join("versions")
-        .join(minecraft)
-        .join(format!("{minecraft}.json"));
-    let raw = std::fs::read_to_string(&version_json).map_err(|error| {
-        ForgeError::Installer(format!(
-            "读不到原版版本 JSON（{}）：{error}",
-            version_json.display()
-        ))
-    })?;
-    let parsed: VanillaVersion = serde_json::from_str(&raw)?;
-
     let key = format!("{side}_mappings");
-    let download = parsed.downloads.get(&key).ok_or_else(|| {
-        ForgeError::Installer(format!("原版版本 JSON 里没有 `{key}`，无法生成 mappings"))
-    })?;
+    let cached = std::fs::read(meta_path(game_dir, minecraft))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<VanillaVersion>(&raw).ok())
+        .filter(|meta| meta.id == minecraft)
+        .and_then(|mut meta| meta.downloads.remove(&key));
+    // 旧安装可能只有 jar，或保存过不含映射字段的精简 JSON。仅当这个
+    // processor 确实需要 mappings 时才补取，避免旧版离线启动依赖网络。
+    let download = if let Some(cached) = cached {
+        cached
+    } else {
+        let describe = |error| ForgeError::Installer(format!("补全原版版本 JSON 失败：{error}"));
+        let manifest = fetch_manifest_from(downloader, manifest_url)
+            .await
+            .map_err(describe)?;
+        let entry = resolve_version(&manifest, minecraft).map_err(describe)?;
+        let (_, raw) = fetch_meta_raw(downloader, entry).await.map_err(describe)?;
+        let mut parsed: VanillaVersion = serde_json::from_str(&raw)?;
+        parsed.downloads.remove(&key).ok_or_else(|| {
+            ForgeError::Installer(format!("原版版本 JSON 里没有 `{key}`，无法生成 mappings"))
+        })?
+    };
 
     let bytes = downloader
-        .fetch_bytes_with_headers(&download.url, &user_agent(), &[])
+        .fetch_bytes_checked(&download.url, &user_agent(), |bytes| {
+            if let Some(expected) = &download.sha1
+                && !qcl_net::verify_sha1(expected, &bytes)
+            {
+                return Err(ForgeError::Installer(format!(
+                    "`{key}` 的 sha1 不匹配（期望 {expected}）"
+                )));
+            }
+            Ok(bytes)
+        })
         .await?;
-    if let Some(expected) = &download.sha1
-        && !qcl_net::verify_sha1(expected, &bytes)
-    {
-        return Err(ForgeError::Installer(format!(
-            "`{key}` 的 sha1 不匹配（期望 {expected}）"
-        )));
-    }
 
-    if let Some(parent) = output.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(output, &bytes)?;
+    write_atomic(output, &bytes)?;
     Ok(())
 }
 
@@ -652,16 +666,78 @@ fn write_version_json(
     // 先确认是合法 JSON：写出去一个坏文件要到启动时才报错。
     serde_json::from_str::<serde_json::Value>(&text)?;
 
-    let dir = game_dir.join("versions").join(&profile.version);
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{}.json", profile.version));
-    std::fs::write(&path, text)?;
-    Ok(path)
+    crate::manifest::write_raw_meta(game_dir, &profile.version, text.as_bytes())?;
+    Ok(meta_path(game_dir, &profile.version))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn mappings_repair_missing_or_incomplete_vanilla_json() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let uri = server.uri();
+        let mappings = "mapping data";
+        let version = serde_json::json!({
+            "id": "1.20.1", "type": "release", "mainClass": "Main", "time": "", "releaseTime": "",
+            "downloads": {
+                "client": { "url": format!("{uri}/client.jar"), "sha1": qcl_net::hex_sha1(b"client"), "size": 6 },
+                "client_mappings": { "url": format!("{uri}/maps"), "sha1": qcl_net::hex_sha1(mappings.as_bytes()) }
+            }
+        }).to_string();
+        let manifest = serde_json::json!({
+            "latest": { "release": "1.20.1", "snapshot": "1.20.1" },
+            "versions": [{ "id": "1.20.1", "type": "release", "time": "", "releaseTime": "",
+                "url": format!("{uri}/version"), "sha1": qcl_net::hex_sha1(version.as_bytes()) }]
+        });
+        Mock::given(path("/manifest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(manifest))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(path("/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(version.clone()))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(path("/maps"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(mappings))
+            .expect(4)
+            .mount(&server)
+            .await;
+
+        for incomplete in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let downloader = HttpDownloader::new(dir.path()).unwrap();
+            let json = meta_path(dir.path(), "1.20.1");
+            std::fs::create_dir_all(json.parent().unwrap()).unwrap();
+            std::fs::write(json.with_extension("jar"), b"client").unwrap();
+            if incomplete {
+                let meta = serde_json::from_str(&version).unwrap();
+                crate::write_meta(dir.path(), &meta).unwrap();
+            }
+            let output = dir.path().join("mappings/client.txt");
+            // 第二次应直接使用本地 JSON，无需再次请求清单或版本文件。
+            for _ in 0..2 {
+                fetch_mojmaps(
+                    &downloader,
+                    dir.path(),
+                    "1.20.1",
+                    SIDE_CLIENT,
+                    &output,
+                    &format!("{uri}/manifest"),
+                )
+                .await
+                .unwrap();
+                assert_eq!(std::fs::read_to_string(&json).unwrap(), version);
+                assert_eq!(std::fs::read_to_string(&output).unwrap(), mappings);
+            }
+        }
+    }
 
     fn builtins() -> BTreeMap<&'static str, String> {
         BTreeMap::from([("SIDE", "client".to_owned()), ("ROOT", "/game".to_owned())])

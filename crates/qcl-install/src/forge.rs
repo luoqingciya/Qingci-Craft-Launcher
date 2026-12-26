@@ -36,10 +36,7 @@ pub const FORGE_MAVEN_BASE: &str = "https://maven.minecraftforge.net/";
 /// NeoForge Maven 根地址。
 pub const NEOFORGE_MAVEN_BASE: &str = "https://maven.neoforged.net/releases/";
 
-/// BMCLAPI 的 Forge 版本接口（比官方 maven metadata 小得多，也快得多）。
-///
-/// 官方 `maven-metadata.xml` 有 213 KB，本机实测约 500 B/s；这个接口只有 56 KB
-/// 且是 JSON。镜像不可用时才回落到官方 XML。
+/// BMCLAPI 的 Forge 版本列表是 JSON，官方 Maven 则返回 XML。
 pub const BMCLAPI_FORGE_API: &str = "https://bmclapi2.bangbang93.com/forge/minecraft";
 
 /// BMCLAPI 的 NeoForge 构建列表。实测 26.2 返回 92 个构建（含 beta）。
@@ -129,73 +126,45 @@ pub async fn fetch_versions(
     kind: ForgeKind,
     game_version: &str,
 ) -> Result<Vec<LoaderInfo>, ForgeError> {
-    match kind {
-        ForgeKind::Forge => fetch_forge_versions(downloader, game_version).await,
-        ForgeKind::NeoForge => fetch_neoforge_versions(downloader, game_version).await,
-    }
-}
+    let (original, mirror, prefix) = match kind {
+        ForgeKind::Forge => (
+            format!("{FORGE_MAVEN_BASE}net/minecraftforge/forge/maven-metadata.xml"),
+            format!("{BMCLAPI_FORGE_API}/{game_version}"),
+            None,
+        ),
+        ForgeKind::NeoForge => (
+            format!("{NEOFORGE_MAVEN_BASE}net/neoforged/neoforge/maven-metadata.xml"),
+            format!("{BMCLAPI_NEOFORGE_API}/{game_version}"),
+            Some(neoforge_prefix(game_version).ok_or_else(|| {
+                ForgeError::Unsupported(format!(
+                    "NeoForge 从 Minecraft 1.20.2 起才独立发布，{game_version} 不受支持"
+                ))
+            })?),
+        ),
+    };
 
-async fn fetch_forge_versions(
-    downloader: &HttpDownloader,
-    game_version: &str,
-) -> Result<Vec<LoaderInfo>, ForgeError> {
-    // 先试镜像的专用接口：体积小、无需解析 XML。
-    let url = format!("{BMCLAPI_FORGE_API}/{game_version}");
-    if let Ok(raw) = downloader.fetch_text(&url).await
-        && let Ok(list) = parse_bmclapi_builds(&raw)
-        && !list.is_empty()
-    {
-        return Ok(list);
-    }
-
-    // 回落官方 maven metadata。慢，但权威且不依赖镜像。
-    let url = format!("{FORGE_MAVEN_BASE}net/minecraftforge/forge/maven-metadata.xml");
-    let raw = downloader.fetch_text(&url).await?;
-    let list = parse_forge_metadata(&raw, game_version);
-    if list.is_empty() {
-        return Err(ForgeError::Unsupported(format!(
-            "Forge 没有适用于 {game_version} 的构建"
-        )));
-    }
-    Ok(list)
-}
-
-async fn fetch_neoforge_versions(
-    downloader: &HttpDownloader,
-    game_version: &str,
-) -> Result<Vec<LoaderInfo>, ForgeError> {
-    let prefix = neoforge_prefix(game_version).ok_or_else(|| {
-        ForgeError::Unsupported(format!(
-            "NeoForge 从 Minecraft 1.20.2 起才独立发布，{game_version} 不受支持"
-        ))
-    })?;
-
-    // 先试镜像的专用接口：`maven.neoforged.net` 在部分网络下连不通（实测直连超时），
-    // 而 BMCLAPI 这个接口可用（26.2 返回 92 个构建）。与 Forge 那边同样的取舍：
-    // 体积小、是 JSON、不依赖 maven。
-    let url = format!("{BMCLAPI_NEOFORGE_API}/{game_version}");
-    if let Ok(raw) = downloader.fetch_text(&url).await
-        && let Ok(list) = parse_bmclapi_builds(&raw)
-    {
-        // 接口已按 MC 版本过滤，这里再按前缀筛一次：防止镜像把别的版本混进来。
-        let filtered: Vec<LoaderInfo> = list
-            .into_iter()
-            .filter(|loader| loader.version.starts_with(&prefix))
-            .collect();
-        if !filtered.is_empty() {
-            return Ok(filtered);
-        }
-    }
-
-    let url = format!("{NEOFORGE_MAVEN_BASE}net/neoforged/neoforge/maven-metadata.xml");
-    let raw = downloader.fetch_text(&url).await?;
-    let list = parse_neoforge_metadata(&raw, &prefix);
-    if list.is_empty() {
-        return Err(ForgeError::Unsupported(format!(
-            "NeoForge 没有适用于 {game_version} 的构建"
-        )));
-    }
-    Ok(list)
+    downloader
+        .fetch_text_pair_checked(&original, &mirror, |mirrored, raw| {
+            let list = if mirrored {
+                let mut builds = parse_bmclapi_builds(raw)?;
+                if let Some(prefix) = &prefix {
+                    builds.retain(|item| item.version.starts_with(prefix));
+                }
+                builds
+            } else if let Some(prefix) = &prefix {
+                parse_neoforge_metadata(raw, prefix)
+            } else {
+                parse_forge_metadata(raw, game_version)
+            };
+            if list.is_empty() {
+                return Err(ForgeError::Unsupported(format!(
+                    "{} 没有适用于 {game_version} 的构建",
+                    kind.display()
+                )));
+            }
+            Ok(list)
+        })
+        .await
 }
 
 /// 解析 BMCLAPI 的 Forge 构建列表。
@@ -413,9 +382,11 @@ pub async fn install(
 
     let log_tail = tail_lines(&output);
     if !output.status.success() {
+        let hint = java_version_hint(java, &output.stdout, &output.stderr);
         return Err(ForgeError::Installer(explain_failure(
             &log_tail,
             output.status.code(),
+            hint.as_deref(),
         )));
     }
 
@@ -463,16 +434,32 @@ async fn download_installer(
     let dir = game_dir.join(INSTALLER_DIR);
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(&name);
-    if path.is_file() {
+    // 只检查文件存在会让中断下载留下的坏缓存永久阻止安装。
+    if let Ok(file) = std::fs::File::open(&path)
+        && valid_installer(file).is_ok()
+    {
         return Ok(path);
     }
 
-    // 安装器 jar 有 5-8 MB，走下载器的镜像与重试逻辑，别自己拼 reqwest。
     let bytes = downloader
-        .fetch_bytes_with_headers(&url, &crate::forge::user_agent(), &[])
+        .fetch_bytes_checked(&url, &user_agent(), |bytes| {
+            valid_installer(std::io::Cursor::new(&bytes))?;
+            Ok::<_, ForgeError>(bytes)
+        })
         .await?;
-    std::fs::write(&path, &bytes)?;
+    qcl_net::write_atomic(&path, &bytes)?;
     Ok(path)
+}
+
+// 验证归档结构及安装描述能否读取；这不代表校验了发布者身份。
+fn valid_installer(reader: impl std::io::Read + std::io::Seek) -> Result<(), ForgeError> {
+    let text = crate::forge_stage::read_profile_from(reader)?;
+    let profile: serde_json::Value = serde_json::from_str(&text)?;
+    if !profile.is_object() || !(profile["install"].is_object() || profile["processors"].is_array())
+    {
+        return Err(ForgeError::Installer("安装器缺少有效的安装描述".to_owned()));
+    }
+    Ok(())
 }
 
 /// 下载器要求的 UA。
@@ -495,18 +482,34 @@ pub(crate) fn tail_lines(output: &std::process::Output) -> Vec<String> {
     lines
 }
 
+/// 版本异常通常出现在调用栈顶部，截取最后几行之前检查完整输出。
+pub(crate) fn java_version_hint(java: &Path, stdout: &[u8], stderr: &[u8]) -> Option<String> {
+    for bytes in [stderr, stdout] {
+        let log = String::from_utf8_lossy(bytes);
+        let advice = if log.contains("UnsupportedClassVersionError") {
+            "当前 Java 无法运行安装器，请选择更高版本的 Java"
+        } else if log.contains("Unsupported class file major version") {
+            "安装器无法读取此版本的字节码，请检查 Java 和加载器是否与游戏版本匹配"
+        } else {
+            continue;
+        };
+        return Some(format!("{advice}（当前使用 {}）", java.display()));
+    }
+    None
+}
+
 /// 把安装器的失败翻译成能指导用户的话。
-fn explain_failure(log: &[String], code: Option<i32>) -> String {
+fn explain_failure(log: &[String], code: Option<i32>, java_hint: Option<&str>) -> String {
     let joined = log.join("\n");
-    let hint = if joined.contains("launcher_profiles") {
+    let hint = if let Some(hint) = java_hint {
+        hint
+    } else if joined.contains("launcher_profiles") {
         "安装器认为目标目录不是启动器目录（缺少 launcher_profiles.json）"
     } else if joined.contains("Failed to validate certificates") || joined.contains("certificate") {
         "安装器无法校验 Mojang / Forge 主机的证书——通常是网络被劫持或代理拦截了 HTTPS"
     } else if joined.contains("Could not connect") || joined.contains("UnknownHost") {
         "安装器连不上 Mojang 或 Forge 的主机。注意安装器**不走镜像**：它访问的是\
          launchermeta.mojang.com 等官方地址"
-    } else if joined.contains("java.lang.UnsupportedClassVersionError") {
-        "安装器要求的 Java 版本比当前运行时更高，请换一个更新的 Java"
     } else {
         "安装器执行失败"
     };
@@ -592,6 +595,44 @@ pub(crate) fn proxy_args(proxy: Option<&str>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn java_version_errors_before_the_log_tail_include_the_selected_java() {
+        let java = Path::new("custom-jdk/bin/java");
+        let stderr = format!(
+            "java.lang.UnsupportedClassVersionError\n{}",
+            "at test.Main\n".repeat(20)
+        );
+        let hint = java_version_hint(java, b"", stderr.as_bytes()).expect("应有升级提示");
+        assert!(hint.contains("更高版本") && hint.contains("custom-jdk"));
+        let hint = java_version_hint(java, b"Unsupported class file major version 70", b"")
+            .expect("应提示版本不匹配");
+        assert!(hint.contains("匹配") && !hint.contains("更高版本"));
+        assert!(java_version_hint(java, b"", b"ClassNotFoundException").is_none());
+    }
+
+    #[test]
+    fn invalid_or_truncated_installer_is_not_reused() {
+        use std::io::{Cursor, Write};
+        assert!(valid_installer(Cursor::new(b"not a jar")).is_err());
+        for (profile, expected) in [
+            (r#"{"processors":[]}"#, true),
+            (r#"{"install":{}}"#, true),
+            ("{}", false),
+            ("{", false),
+        ] {
+            let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            archive
+                .start_file(
+                    "install_profile.json",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            archive.write_all(profile.as_bytes()).unwrap();
+            let file = archive.finish().unwrap();
+            assert_eq!(valid_installer(file).is_ok(), expected);
+        }
+    }
 
     #[test]
     fn bmclapi_neoforge_list_filters_beta_and_sorts() {
