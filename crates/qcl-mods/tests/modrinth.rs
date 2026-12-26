@@ -523,7 +523,7 @@ async fn check_updates_reports_newer_files_only() {
 
     // 两个已装模组：sodium 有新版本，lithium 没有。
     std::fs::write(mods.join("sodium-old.jar"), b"x").expect("应能写入");
-    std::fs::write(mods.join("lithium.jar"), b"x").expect("应能写入");
+    std::fs::write(mods.join("lithium.jar"), b"same").expect("应能写入");
     qcl_mods::manifest::remember(&mods, "sodium-old.jar", "AANobbMI", "0.9.0").expect("应能记下");
     qcl_mods::manifest::remember(&mods, "lithium.jar", "gvQqBUqZ", "0.26.0").expect("应能记下");
 
@@ -538,7 +538,7 @@ async fn check_updates_reports_newer_files_only() {
     assert_eq!(
         report.updates.len(),
         1,
-        "只有文件名变了才算更新：{report:?}"
+        "同名同内容的文件不应该出现：{report:?}"
     );
     assert_eq!(report.updates[0].file_name, "sodium-old.jar");
     assert_eq!(report.updates[0].latest_file_name, "sodium-new.jar");
@@ -763,4 +763,188 @@ async fn check_updates_does_not_call_network_errors_incompatible() {
 
     assert!(report.updates.is_empty());
     assert!(report.incompatible.is_empty(), "网络错误不是不兼容");
+    assert_eq!(report.failed, ["sodium.jar"]);
+}
+
+fn existing_mod(dir: &TempDir, filename: &str, id: &str, body: &[u8]) {
+    let mods = dir.path().join("mods");
+    std::fs::create_dir_all(&mods).unwrap();
+    std::fs::write(mods.join(filename), body).unwrap();
+    qcl_mods::manifest::remember(&mods, filename, id, "0.9").unwrap();
+}
+
+#[tokio::test]
+async fn rechecking_an_already_updated_mod_keeps_the_current_file() {
+    let dir = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    mount_project(&server, "main", "main.jar", b"same", &[]).await;
+    existing_mod(&dir, "main.jar", "main", b"same");
+
+    let files = qcl_mods::update_from(
+        Arc::new(downloader(&dir)),
+        &server.uri(),
+        "main",
+        "main.jar",
+        "26.3",
+        "forge",
+    )
+    .await
+    .unwrap();
+    assert!(files.is_empty());
+    assert_eq!(
+        std::fs::read(dir.path().join("mods/main.jar")).unwrap(),
+        b"same"
+    );
+}
+
+#[tokio::test]
+async fn same_filename_different_contents_are_verified_and_repaired() {
+    let dir = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    mount_project(&server, "main", "main.jar", b"new", &[]).await;
+    existing_mod(&dir, "main.jar", "main", b"old");
+    let client = Arc::new(downloader(&dir));
+    let check = qcl_mods::check_updates_from(&client, &server.uri(), "26.3", "forge")
+        .await
+        .unwrap();
+    assert_eq!(check.updates.len(), 1);
+    let files = qcl_mods::update_from(client, &server.uri(), "main", "main.jar", "26.3", "forge")
+        .await
+        .unwrap();
+    assert_eq!(files, ["mods/main.jar"]);
+    assert_eq!(
+        std::fs::read(dir.path().join("mods/main.jar")).unwrap(),
+        b"new"
+    );
+}
+
+#[tokio::test]
+async fn dependency_failure_preserves_old_mod_even_if_new_name_is_the_same() {
+    let dir = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    mount_project(&server, "main", "main.jar", b"new", &["missing"]).await;
+    existing_mod(&dir, "main.jar", "main", b"old");
+    let result = qcl_mods::update_from(
+        Arc::new(downloader(&dir)),
+        &server.uri(),
+        "main",
+        "main.jar",
+        "26.3",
+        "forge",
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(
+        std::fs::read(dir.path().join("mods/main.jar")).unwrap(),
+        b"old"
+    );
+    assert_eq!(
+        qcl_mods::manifest::load(&dir.path().join("mods"))["main.jar"].version_number,
+        "0.9"
+    );
+}
+
+#[tokio::test]
+async fn incoming_update_cannot_replace_an_unrelated_file() {
+    let dir = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    mount_project(&server, "main", "new.jar", b"new", &[]).await;
+    existing_mod(&dir, "old.jar", "main", b"old");
+    let mods = dir.path().join("mods");
+    std::fs::write(mods.join("new.jar"), b"user").unwrap();
+    let client = Arc::new(downloader(&dir));
+    let err = qcl_mods::update_from(
+        Arc::clone(&client),
+        &server.uri(),
+        "main",
+        "old.jar",
+        "26.3",
+        "forge",
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, ModError::Conflict(_)));
+    assert_eq!(std::fs::read(mods.join("new.jar")).unwrap(), b"user");
+    assert_eq!(std::fs::read(mods.join("old.jar")).unwrap(), b"old");
+
+    std::fs::remove_file(mods.join("new.jar")).unwrap();
+    qcl_mods::update_from(client, &server.uri(), "main", "old.jar", "26.3", "forge")
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(mods.join("new.jar")).unwrap(), b"new");
+    assert!(!mods.join("old.jar").exists());
+    let manifest = qcl_mods::manifest::load(&mods);
+    assert_eq!(manifest.len(), 1);
+    assert_eq!(manifest["new.jar"].project_id, "main");
+}
+
+#[cfg(unix)]
+#[test]
+fn removing_an_alias_never_deletes_its_target() {
+    let dir = TempDir::new().unwrap();
+    existing_mod(&dir, "original.jar", "main", b"original");
+    let mods = dir.path().join("mods");
+    std::os::unix::fs::symlink("original.jar", mods.join("link.jar")).unwrap();
+    assert!(qcl_mods::remove(dir.path(), "link.jar").is_err());
+    assert_eq!(
+        std::fs::read(mods.join("original.jar")).unwrap(),
+        b"original"
+    );
+}
+
+#[tokio::test]
+async fn another_mod_reuses_a_verified_compatible_dependency_instead_of_installing_two() {
+    let dir = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    mount_project(&server, "main", "main.jar", b"main", &["api"]).await;
+    existing_mod(&dir, "api-old.jar", "api", b"old");
+    let body = serde_json::json!([
+        {"version_number":"2.0", "files":[{"filename":"api-new.jar", "size":3,
+            "url":format!("{}/files/api-new.jar", server.uri()), "hashes":{"sha1":hex_sha1(b"new")}}]},
+        {"version_number":"0.9", "files":[{"filename":"api-old.jar", "size":3,
+            "url":format!("{}/files/api-old.jar", server.uri()), "hashes":{"sha1":hex_sha1(b"old")}}]}
+    ]);
+    Mock::given(path("/project/api/version"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&server)
+        .await;
+    let result = qcl_mods::install_with_dependencies_from(
+        Arc::new(downloader(&dir)),
+        &server.uri(),
+        "main",
+        "26.3",
+        "fabric",
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, ["mods/main.jar"]);
+    assert!(!dir.path().join("mods/api-new.jar").exists());
+    assert_eq!(
+        std::fs::read(dir.path().join("mods/api-old.jar")).unwrap(),
+        b"old"
+    );
+}
+
+#[tokio::test]
+async fn incompatible_dependency_keeps_existing_files_and_does_not_install_a_duplicate() {
+    let dir = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    mount_project(&server, "main", "main.jar", b"main", &["api"]).await;
+    mount_project(&server, "api", "new.jar", b"new", &[]).await;
+    existing_mod(&dir, "old.jar", "api", b"old");
+    let result = qcl_mods::install_with_dependencies_from(
+        Arc::new(downloader(&dir)),
+        &server.uri(),
+        "main",
+        "26.3",
+        "fabric",
+    )
+    .await;
+    assert!(matches!(result, Err(ModError::DependencyMismatch(_))));
+    assert!(!dir.path().join("mods/new.jar").exists());
+    assert!(!dir.path().join("mods/main.jar").exists());
+    assert_eq!(
+        std::fs::read(dir.path().join("mods/old.jar")).unwrap(),
+        b"old"
+    );
 }
