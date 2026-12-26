@@ -65,6 +65,7 @@ async fn reports_non_zero_exit_code() {
     let outcome = process.wait(|_| {}).await.expect("应能等待");
 
     assert_eq!(outcome.exit_code, Some(3));
+    assert!(!outcome.cancelled);
     assert!(!outcome.is_success(), "非零退出码不应判为成功");
 }
 
@@ -212,6 +213,8 @@ async fn cancel_terminates_a_long_running_process() {
     .expect("等待应成功");
 
     assert!(!outcome.is_success(), "被取消的进程不应报告成功退出");
+    assert!(outcome.cancelled);
+    assert!(outcome.duration >= Duration::from_millis(80));
 }
 
 #[tokio::test]
@@ -229,5 +232,106 @@ async fn cancel_that_never_fires_behaves_like_wait() {
     assert!(
         lines.iter().any(|line| line.text.contains("done")),
         "不取消时日志仍应正常转发"
+    );
+}
+
+#[tokio::test]
+async fn invalid_bytes_do_not_hide_later_lines_or_the_last_unterminated_error() {
+    let dir = temp_dir();
+    std::fs::write(
+        dir.path().join("out.txt"),
+        b"one\r\ninvalid-\xff\n\nthree\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("err.txt"), b"\xfe\nlast-error").unwrap();
+    #[cfg(windows)]
+    let command = shell("type out.txt & type err.txt 1>&2 & exit 7");
+    #[cfg(not(windows))]
+    let command = shell("cat out.txt; cat err.txt 1>&2; exit 7");
+    let mut process = spawn(&command, dir.path()).unwrap();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let outcome = process
+        .wait(|line| match line.stream {
+            LogStream::Stdout => stdout.push(line.text),
+            LogStream::Stderr => stderr.push(line.text),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.exit_code, Some(7));
+    assert!(!outcome.cancelled);
+    assert_eq!(stdout, ["one", "invalid-\u{fffd}", "", "three"]);
+    assert_eq!(stderr, ["\u{fffd}", "last-error"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancellation_counts_time_spent_running_even_after_both_pipes_close() {
+    let dir = temp_dir();
+    let command = shell("exec 1>&- 2>&-; exec sleep 30");
+    let mut process = spawn(&command, dir.path()).unwrap();
+    let cancel = tokio::time::sleep(Duration::from_millis(120));
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        process.wait_or_cancel(cancel, |_| {}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!outcome.is_success());
+    assert!(
+        outcome.duration >= Duration::from_millis(100),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn all_buffered_logs_are_delivered_before_the_exit_result() {
+    let dir = temp_dir();
+    // 输出量超过通道和管道容量，最后一行没有换行符。
+    let mut text = "log line with enough data to fill the pipe\n".repeat(10_000);
+    text.push_str("final error");
+    std::fs::write(dir.path().join("burst.txt"), text).unwrap();
+    #[cfg(windows)]
+    let command = shell("type burst.txt 1>&2 & exit 9");
+    #[cfg(not(windows))]
+    let command = shell("cat burst.txt 1>&2; exit 9");
+    let mut process = spawn(&command, dir.path()).unwrap();
+    let mut lines = Vec::new();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        process.wait(|line| {
+            if line.stream == LogStream::Stderr {
+                lines.push(line.text);
+            }
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(outcome.exit_code, Some(9));
+    assert_eq!(lines.len(), 10_001);
+    assert_eq!(lines.last().unwrap(), "final error");
+    // 重复等待不应再收到迟到的日志，也不应重新计时。
+    let repeated = process.wait(|_| panic!("日志重复投递")).await.unwrap();
+    assert_eq!(outcome, repeated);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn output_delayed_by_an_inherited_pipe_is_drained_before_exit() {
+    let dir = temp_dir();
+    // 主进程先退出，子进程仍持有 stderr。原始退出码和最后一行都应保留。
+    let command = shell("(sleep 0.1; printf 'late-message' >&2) & exit 17");
+    let mut process = spawn(&command, dir.path()).unwrap();
+    let mut logs = Vec::new();
+    let outcome = process.wait(|line| logs.push(line)).await.unwrap();
+    assert_eq!(outcome.exit_code, Some(17));
+    assert!(!outcome.cancelled);
+    assert!(
+        logs.iter()
+            .any(|line| line.stream == LogStream::Stderr && line.text == "late-message")
     );
 }
