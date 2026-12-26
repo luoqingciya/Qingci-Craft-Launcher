@@ -19,21 +19,24 @@ export type LogEntry = { id: number; stream: LogStreamKind; text: string };
 export const MAX_LINES = 2000;
 
 /**
- * 追加一行并截断到上限。
+ * 追加一批日志，只复制要保留的行。
  *
  * 返回新数组（不修改入参）：React 依赖引用变化判断是否重渲染，
  * 原地 `push` 会导致界面不更新。
  */
-export function appendLog(
+export function appendLogs(
   lines: readonly LogEntry[],
-  entry: LogEntry,
+  batch: readonly LogEntry[],
   max: number = MAX_LINES,
 ): LogEntry[] {
-  const next = [...lines, entry];
   if (max <= 0) {
     return [];
   }
-  return next.length > max ? next.slice(next.length - max) : next;
+  if (batch.length >= max) {
+    return batch.slice(-max);
+  }
+  const remaining = max - batch.length;
+  return lines.length <= remaining ? lines.concat(batch) : lines.slice(-remaining).concat(batch);
 }
 
 /** 日志级别。由文本推导，不额外存字段——存了就要在每条追加路径上维护它。 */
@@ -76,8 +79,11 @@ export function filterLogs(
   lines: readonly LogEntry[],
   level: LogLevel | "all",
   query: string,
-): LogEntry[] {
+): readonly LogEntry[] {
   const needle = query.trim().toLowerCase();
+  if (level === "all" && !needle) {
+    return lines;
+  }
   return lines.filter((line) => {
     if (level !== "all" && levelOf(line) !== level) {
       return false;

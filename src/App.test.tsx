@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // 附加条款（第 7 条）：见 ADDITIONAL-TERMS.md
 
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 
@@ -38,7 +38,7 @@ const settings: api.SettingsView = {
   gameDir: "/game", defaultGameDir: "/game", isCustom: false, fallbackReason: null,
   playerName: "Player", memoryMb: null, memoryRange: [512, 65536], javaPath: null,
   selectedVersion: "1.20.1", loaderKind: "forge", loaderVersion: "47.2.0",
-  downloadSource: "official", instances: [], activeInstance: "默认",
+  downloadSource: "auto", instances: [], activeInstance: "默认",
 };
 
 it("实例记录已移除但目录清理失败时，同步当前实例并保留错误提示", async () => {
@@ -63,4 +63,72 @@ it("实例记录已移除但目录清理失败时，同步当前实例并保留�
   expect(await screen.findByText(/已移除实例，但删除目录失败/)).toBeInTheDocument();
   expect(screen.queryByText("旧整合包")).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: /默认\s*当前/ })).toBeDisabled();
+});
+
+function crashBeforeLaunchReturns() {
+  listeners.get(api.GAME_LOG_EVENT)!({ payload: { stream: "stderr", text: "Incompatible mod set!" } });
+  listeners.get(api.GAME_EXIT_EVENT)!({ payload: { code: 1, durationSecs: 0.1, crashReport: null } });
+}
+
+it("游戏立即退出时以退出事件为准，迟到的启动结果和初始状态不能覆盖它", async () => {
+  vi.mocked(api.getSettings).mockResolvedValue(settings);
+  vi.mocked(api.listVersions).mockResolvedValue([]);
+  let statusReady!: (status: api.GameStatus) => void;
+  vi.mocked(api.gameStatus).mockReturnValueOnce(new Promise((resolve) => { statusReady = resolve; }));
+  vi.mocked(api.launchGame).mockImplementationOnce(async () => crashBeforeLaunchReturns());
+
+  render(<App />);
+  await userEvent.click(await screen.findByRole("button", { name: /^启动游戏/ }));
+  expect(api.launchGame).toHaveBeenCalledWith("1.20.1", "47.2.0", "forge");
+  expect(await screen.findByRole("heading", { name: /模组依赖/ })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /^启动游戏/ })).toBeEnabled();
+  await act(async () => statusReady({ running: true, version: "1.20.1" }));
+  expect(screen.getByRole("status")).toHaveTextContent("未运行");
+  expect(screen.getByRole("button", { name: "停止" })).toBeDisabled();
+});
+
+it("启动命令失败时记录错误，清除上一局的崩溃卡片并保留历史", async () => {
+  vi.mocked(api.getSettings).mockResolvedValue(settings);
+  vi.mocked(api.listVersions).mockResolvedValue([]);
+  vi.mocked(api.launchGame)
+    .mockImplementationOnce(async () => crashBeforeLaunchReturns())
+    .mockRejectedValueOnce("没有可用的 Java");
+
+  render(<App />);
+  await userEvent.click(await screen.findByRole("button", { name: /^启动游戏/ }));
+  await screen.findByRole("heading", { name: /模组依赖/ });
+  await userEvent.click(screen.getByRole("button", { name: /^启动游戏/ }));
+  expect(await screen.findByText("没有可用的 Java")).toBeInTheDocument();
+  expect(screen.getByRole("log")).toHaveTextContent("启动失败：没有可用的 Java");
+  expect(screen.getByRole("log")).toHaveTextContent("Incompatible mod set!");
+  expect(screen.queryByRole("button", { name: "复制摘要" })).toBeNull();
+});
+
+it("切换实例后收起之前的崩溃摘要，日志按实例分隔", async () => {
+  vi.mocked(api.listVersions).mockClear();
+  vi.mocked(api.listJava).mockClear();
+  const active = {
+    name: "默认", gameDir: "/game", active: true, isDefaultDir: true,
+    selectedVersion: "1.20.1", loaderKind: "forge", loaderVersion: "47.2.0",
+  };
+  const other = { ...active, name: "生存", gameDir: "/survival", isDefaultDir: false };
+  vi.mocked(api.getSettings).mockResolvedValue({
+    ...settings, instances: [active, { ...other, active: false }],
+  });
+  vi.mocked(api.switchInstance).mockResolvedValue({
+    ...settings, activeInstance: other.name, gameDir: other.gameDir, isCustom: true,
+    instances: [{ ...active, active: false }, other],
+  });
+  vi.mocked(api.listVersions).mockResolvedValue([]);
+  vi.mocked(api.launchGame).mockImplementationOnce(async () => crashBeforeLaunchReturns());
+
+  render(<App />);
+  await userEvent.click(await screen.findByRole("button", { name: /^启动游戏/ }));
+  await screen.findByRole("heading", { name: /模组依赖/ });
+  await userEvent.selectOptions(screen.getByLabelText("切换实例"), other.name);
+  expect(await screen.findByText(/已切换到实例「生存」/)).toBeInTheDocument();
+  expect(api.listVersions).toHaveBeenCalledTimes(1);
+  expect(api.listJava).toHaveBeenCalledTimes(2);
+  expect(screen.getByRole("log")).toHaveTextContent("Incompatible mod set!");
+  expect(screen.queryByRole("button", { name: "复制摘要" })).toBeNull();
 });
