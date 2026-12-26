@@ -5,13 +5,16 @@
 //! 下载源。
 //!
 //! Mojang 的下载端点在部分网络下不可达，[BMCLAPI](https://bmclapidoc.bangbang93.com/)
-//! 提供了同结构的镜像。这里只做一件事：**把官方地址改写成镜像地址**。
+//! 提供了同结构的镜像。这里负责地址匹配、策略选择和按资源分组的短期回退。
 //!
 //! 用地址改写而不是在每个调用点各写一套 URL，是因为 URL 的来源太分散——版本清单、
 //! 版本 JSON 里的 client jar、libraries 的 artifact、资产对象、Fabric 元数据，
 //! 任何一处漏改，用户看到的就是「其他都下好了，卡在某一个文件」。
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// 官方前缀 → 镜像前缀。
 ///
@@ -93,8 +96,10 @@ fn mirror_of(url: &str) -> Option<String> {
 /// 下载源。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DownloadSource {
-    /// Mojang 官方端点。
+    /// 从原站开始，根据近期的可用性调整同类请求。
     #[default]
+    Auto,
+    /// 仅使用原站，不添加 BMCLAPI 候选。
     Official,
     /// BMCLAPI 镜像，国内可达性更好。
     Bmclapi,
@@ -109,7 +114,7 @@ impl DownloadSource {
     /// 前缀比对带上结尾的 `/`：`https://piston-meta.mojang.com.evil.com/` 这种
     /// 相似主机不会被误判成官方域名。
     pub fn rewrite<'a>(self, url: &'a str) -> Cow<'a, str> {
-        if self == Self::Official {
+        if self != Self::Bmclapi {
             return Cow::Borrowed(url);
         }
 
@@ -119,21 +124,29 @@ impl DownloadSource {
         }
     }
 
-    /// 依次尝试的地址：优先该源，失败再换另一个。
-    ///
-    /// **两个方向都回落**：
-    /// - 选了镜像：先镜像、再官方——BMCLAPI 的元数据端点会 302 到 CDN 节点
-    ///   （`bmclapi*.sakura.sld.tw`），那些节点在某些网络下直接 reset。
-    /// - 选了官方：先官方、再镜像——`meta.fabricmc.net` 这类主机在部分网络下
-    ///   根本连不通，只给官方地址等于把加载器安装卡死在那里（用户实际遇到过）。
-    ///
-    /// 不是已知官方主机的地址只返回它自己——认证、Modrinth 这些不该被重试。
+    /// 静态尝试顺序。未知主机不改写，下载器还会按同类资源的近期可用性调序。
     #[must_use]
     pub fn candidates<'a>(self, url: &'a str) -> Vec<Cow<'a, str>> {
-        match (self, mirror_of(url)) {
-            (Self::Official, Some(mirror)) => vec![Cow::Borrowed(url), Cow::Owned(mirror)],
-            (Self::Bmclapi, Some(mirror)) => vec![Cow::Owned(mirror), Cow::Borrowed(url)],
-            (_, None) => vec![Cow::Borrowed(url)],
+        if self == Self::Official {
+            // 旧清单有可能已经写入镜像绝对地址。严格模式不再主动请求该入口。
+            if is_bmclapi(url) {
+                return Vec::new();
+            }
+            return vec![Cow::Borrowed(url)];
+        }
+        self.ordered(url, mirror_of(url).map(Cow::Owned))
+    }
+
+    pub(crate) fn ordered<'a>(
+        self,
+        url: &'a str,
+        mirror: Option<Cow<'a, str>>,
+    ) -> Vec<Cow<'a, str>> {
+        let original = Cow::Borrowed(url);
+        match (self, mirror) {
+            (Self::Auto, Some(other)) => vec![original, other],
+            (Self::Bmclapi, Some(other)) => vec![other, original],
+            _ => vec![original],
         }
     }
 
@@ -141,6 +154,7 @@ impl DownloadSource {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Official => "official",
             Self::Bmclapi => "bmclapi",
         }
@@ -152,8 +166,100 @@ impl DownloadSource {
     #[must_use]
     pub fn parse(value: &str) -> Self {
         match value.trim() {
+            "auto" => Self::Auto,
             "bmclapi" => Self::Bmclapi,
             _ => Self::Official,
         }
+    }
+}
+
+pub(crate) fn is_bmclapi(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .is_ok_and(|parsed| parsed.host_str() == Some("bmclapi2.bangbang93.com"))
+}
+
+/// 不同上游的可达性互不影响。Forge 的构建列表使用专用接口，单独记录。
+fn group(url: &str) -> Option<&'static str> {
+    if url.ends_with("/maven-metadata.xml") {
+        return Some(if url.contains("/net/neoforged/") {
+            "neoforge-list"
+        } else {
+            "forge-list"
+        });
+    }
+    RULES
+        .iter()
+        .find(|(prefix, _)| url.starts_with(prefix))
+        .map(|(prefix, _)| *prefix)
+}
+
+/// 只有备选源真正成功后才调整后续顺序。过一分钟重新尝试首选源。
+#[derive(Debug, Default)]
+pub(crate) struct SourceHealth(Mutex<HashMap<&'static str, Instant>>);
+
+impl SourceHealth {
+    pub(crate) fn prefer_backup(&self, url: &str) -> bool {
+        let Some(key) = group(url) else { return false };
+        let cache = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        cache
+            .get(key)
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+    }
+
+    pub(crate) fn record(&self, url: &str, backup: bool) {
+        let Some(key) = group(url) else { return };
+        let mut cache = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        if backup {
+            // 仅本次实际换源时记时，命中历史顺序不会续期。
+            cache.insert(key, Instant::now());
+        } else {
+            cache.remove(key);
+        }
+    }
+}
+
+/// 一次安装中已成功取回内容的来源。网络层不把 URL 或服务端错误正文交给进度界面。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SourceUsage {
+    /// 至少一次直接从原地址取得内容。
+    pub original: bool,
+    /// 至少一次通过 BMCLAPI 取得内容。
+    pub bmclapi: bool,
+    /// 最近一次使用另一来源的原因。
+    pub fallback: Option<&'static str>,
+}
+
+impl SourceUsage {
+    /// 供界面展示的来源标识。尚无下载或全部命中本地缓存时为空。
+    #[must_use]
+    pub fn label(self) -> Option<&'static str> {
+        match (self.original, self.bmclapi) {
+            (true, true) => Some("mixed"),
+            (true, false) => Some("official"),
+            (false, true) => Some("bmclapi"),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cooldown_expires_and_does_not_affect_other_hosts() {
+        let url = "https://resources.download.minecraft.net/ab/abc";
+        let health = SourceHealth::default();
+        health.record(url, true);
+        assert!(health.prefer_backup("https://resources.download.minecraft.net/bc/bcd"));
+        assert!(
+            !health
+                .prefer_backup("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json")
+        );
+        health.0.lock().unwrap().insert(
+            group(url).unwrap(),
+            Instant::now() - Duration::from_secs(61),
+        );
+        assert!(!health.prefer_backup(url));
     }
 }

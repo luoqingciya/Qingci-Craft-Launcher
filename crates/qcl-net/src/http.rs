@@ -12,19 +12,20 @@
 //!    不加拦截就等于给了对方任意写文件的能力。
 //! 3. **边下边算哈希**。避免为了校验把几十 MB 的文件再读一遍。
 
+use std::borrow::Cow;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 use crate::executor::{DownloadError, DownloadOps};
 use crate::plan::DownloadTask;
 use crate::retry::is_retryable_status;
-use crate::source::DownloadSource;
+use crate::source::{DownloadSource, SourceHealth, SourceUsage, is_bmclapi};
 use crate::verify::Sha1Hasher;
 
 /// 建立连接的超时。不设整体超时：大文件传输耗时本就不可预估。
@@ -33,66 +34,20 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// 读取本地文件校验时的缓冲区大小。
 const VERIFY_BUFFER: usize = 64 * 1024;
 
-/// 镜像连续失败多少次后暂时不再尝试它。
-///
-/// 实测过一种情况：BMCLAPI 的**资产**端点在某个网络下 8 个请求里 7 个直接
-/// reset，而官方端点 8/8 成功。此时若每个文件都先试一次镜像，每个文件就多花
-/// 半秒左右，几千个资产叠加起来就是「下载很慢」。
-const MIRROR_FAILURE_THRESHOLD: u32 = 5;
-
-/// 熔断持续时间。到点后再给镜像一次机会——网络状况会变，不能永久拉黑。
-const MIRROR_OPEN_FOR: Duration = Duration::from_secs(60);
-
-/// 镜像熔断器：连续失败到阈值就暂时把镜像排到候选末尾。
-#[derive(Debug, Default)]
-struct MirrorBreaker {
-    failures: AtomicU32,
-    open_until: std::sync::Mutex<Option<Instant>>,
-}
-
-impl MirrorBreaker {
-    /// 是否处于熔断期。
-    fn is_open(&self) -> bool {
-        let guard = self
-            .open_until
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.is_some_and(|until| Instant::now() < until)
-    }
-
-    /// 记一次镜像失败；到阈值就打开熔断。
-    fn record_failure(&self) {
-        let count = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
-        if count >= MIRROR_FAILURE_THRESHOLD {
-            let mut guard = self
-                .open_until
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *guard = Some(Instant::now() + MIRROR_OPEN_FOR);
-            self.failures.store(0, Ordering::Relaxed);
-        }
-    }
-
-    /// 镜像成功一次就清零：要的是**连续**失败，偶发一两次不该累积。
-    fn record_success(&self) {
-        self.failures.store(0, Ordering::Relaxed);
-    }
-}
-
 /// 基于 HTTP 与本地文件系统的下载器。
 #[derive(Debug, Clone)]
 pub struct HttpDownloader {
     client: reqwest::Client,
     game_dir: PathBuf,
     source: DownloadSource,
-    /// 熔断状态随 `Clone` 共享：同一个下载器的所有副本看的是同一份统计。
-    mirror: Arc<MirrorBreaker>,
+    health: Arc<SourceHealth>,
+    usage: Arc<Mutex<SourceUsage>>,
 }
 
 impl HttpDownloader {
-    /// 以默认客户端配置创建下载器（官方源）。
+    /// 以默认客户端配置创建下载器（自动选择）。
     pub fn new(game_dir: impl Into<PathBuf>) -> Result<Self, DownloadError> {
-        Self::with_source(game_dir, DownloadSource::Official)
+        Self::with_source(game_dir, DownloadSource::default())
     }
 
     /// 以指定下载源创建下载器。
@@ -114,7 +69,11 @@ impl HttpDownloader {
     /// 改字段——避免改到别的任务手里那份。
     #[must_use]
     pub fn using(mut self, source: DownloadSource) -> Self {
-        self.source = source;
+        if self.source != source {
+            self.health = Arc::default();
+            self.usage = Arc::default();
+            self.source = source;
+        }
         self
     }
 
@@ -124,24 +83,54 @@ impl HttpDownloader {
         self.source
     }
 
-    /// 候选地址，附带镜像熔断。
-    ///
-    /// 熔断打开时把镜像排到末尾：仍然留作最后手段，但不再让每个文件都先陪它
-    /// 失败一次。实测镜像的资产端点整段不可用时，这一改动把每文件的固定开销
-    /// 从「一次失败的镜像请求」降到零。
-    fn candidates<'a>(&self, url: &'a str) -> Vec<std::borrow::Cow<'a, str>> {
-        let candidates = self.source.candidates(url);
-        if self.source == DownloadSource::Bmclapi && candidates.len() > 1 && self.mirror.is_open() {
-            return candidates.into_iter().rev().collect();
+    /// 同一安装或启动任务共享统计，不受后台刷新列表影响。
+    #[must_use]
+    pub fn for_install(&self) -> Self {
+        Self {
+            usage: Arc::default(),
+            ..self.clone()
         }
-        candidates
+    }
+
+    /// 从任务开始至今成功使用过的下载源。
+    #[must_use]
+    pub fn source_usage(&self) -> SourceUsage {
+        *self.usage.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn candidates<'a>(&self, url: &'a str, mirror: Option<&'a str>) -> Vec<Cow<'a, str>> {
+        let mut urls = match mirror {
+            Some(other) => self.source.ordered(url, Some(Cow::Borrowed(other))),
+            None => self.source.candidates(url),
+        };
+        if urls.len() > 1 && self.health.prefer_backup(url) {
+            urls.reverse();
+        }
+        urls
+    }
+
+    fn record_success(
+        &self,
+        url: &str,
+        mirrored: bool,
+        paired: bool,
+        reason: Option<&'static str>,
+    ) {
+        let backup = paired && mirrored != (self.source == DownloadSource::Bmclapi);
+        if paired && (reason.is_some() || !backup) {
+            self.health.record(url, backup);
+        }
+        let mut usage = self.usage.lock().unwrap_or_else(|err| err.into_inner());
+        usage.original |= !mirrored;
+        usage.bmclapi |= mirrored;
+        if let Some(reason) = reason {
+            usage.fallback = Some(reason);
+        } else if backup && usage.fallback.is_none() {
+            usage.fallback = Some("首选源近期不可用");
+        }
     }
 
     /// 按下载源的顺序发请求，成功就返回。
-    ///
-    /// 镜像优先、官方兜底。**必须有兜底**：BMCLAPI 的元数据端点会 302 到
-    /// `bmclapi*.sakura.sld.tw` 这些 CDN 节点，它们在某些网络下直接 reset——
-    /// 没有兜底时用户切到镜像反而连版本列表都拿不到，比不切更糟。
     ///
     /// 只有「连接失败」或「明确的失败状态」才换下一个地址。重定向是镜像的正常行为
     /// （reqwest 会自己跟），不能当成失败。
@@ -156,27 +145,17 @@ impl HttpDownloader {
         let mut last_response: Option<reqwest::Response> = None;
         let mut last_error: Option<DownloadError> = None;
 
-        for candidate in self.candidates(url) {
-            let is_mirror = candidate.as_ref() != url;
+        for candidate in self.candidates(url, None) {
             match build(&self.client, candidate.as_ref()).send().await {
                 Ok(response) if response.status().is_success() => {
-                    if is_mirror {
-                        self.mirror.record_success();
-                    }
                     return Ok(response);
                 }
                 Ok(response) => {
-                    if is_mirror {
-                        self.mirror.record_failure();
-                    }
                     // 全部失败时把最后一个响应交回去，让调用方按原有逻辑报错，
                     // 这样错误信息里才有真实的状态码，而不是一句笼统的「都失败了」。
                     last_response = Some(response);
                 }
                 Err(error) => {
-                    if is_mirror {
-                        self.mirror.record_failure();
-                    }
                     last_error = Some(DownloadError::Network(error.to_string()));
                 }
             }
@@ -195,8 +174,9 @@ impl HttpDownloader {
         Self {
             client,
             game_dir: game_dir.into(),
-            source: DownloadSource::Official,
-            mirror: Arc::new(MirrorBreaker::default()),
+            source: DownloadSource::default(),
+            health: Arc::default(),
+            usage: Arc::default(),
         }
     }
 
@@ -460,7 +440,7 @@ impl HttpDownloader {
         let Ok(path) = self.resolve(relative) else {
             return false;
         };
-        hash_file(&path)
+        hash_file(path, None)
             .await
             .is_some_and(|digest| digest.eq_ignore_ascii_case(expected_sha1))
     }
@@ -479,13 +459,14 @@ impl HttpDownloader {
     ) -> Result<(), DownloadError> {
         let mut last_error: Option<DownloadError> = None;
 
-        for candidate in self.candidates(&task.url) {
-            let is_mirror = candidate.as_ref() != task.url;
+        let urls = self.candidates(&task.url, None);
+        let paired = urls.len() > 1;
+        let mut reason = None;
+        for candidate in urls {
+            let is_mirror = candidate.as_ref() != task.url || (!paired && is_bmclapi(&task.url));
             match self.download_one(&candidate, task, part).await {
                 Ok(()) => {
-                    if is_mirror {
-                        self.mirror.record_success();
-                    }
+                    self.record_success(&task.url, is_mirror, paired, reason);
                     return Ok(());
                 }
                 // 本地问题换源也解决不了，立刻放弃。
@@ -494,16 +475,20 @@ impl HttpDownloader {
                 }
                 // 连接失败、失败状态码、摘要不符——都可能是这个源的问题，换下一个。
                 Err(error) => {
-                    if is_mirror {
-                        self.mirror.record_failure();
+                    reason = Some(if matches!(error, DownloadError::Checksum(_)) {
+                        "内容校验失败"
+                    } else {
+                        "请求失败"
+                    });
+                    // 备选源可能还没同步。它的 404 不应阻止执行器重试原站的临时故障。
+                    if last_error.is_none() || error.is_retryable() {
+                        last_error = Some(error);
                     }
-                    last_error = Some(error);
                 }
             }
         }
 
-        // 返回最后一个源（也就是官方）的错误：那才是用户该看到的结论。
-        Err(last_error.unwrap_or_else(|| DownloadError::Other("没有可用的下载地址".to_owned())))
+        Err(last_error.unwrap_or_else(no_source))
     }
 
     /// 从**一个**地址下载并校验；候选顺序由 [`Self::download_to_part`] 负责。
@@ -572,20 +557,12 @@ impl DownloadOps for HttpDownloader {
     /// 判断文件是否已就绪。
     ///
     /// 先比大小（廉价，能挡住截断），再比 SHA-1（较贵，但能挡住内容被篡改或损坏）。
-    /// 当前只对版本文件（客户端 jar + 依赖库，约 100 MB）做校验，耗时可接受；
-    /// 若将来对全量资产（数百 MB）也逐次校验，需要引入基于大小与修改时间的缓存。
+    /// 版本、库和资产都按相同规则验证，同名同大小的损坏文件也能修复。
     async fn is_present(&self, task: &DownloadTask) -> bool {
         let Ok(path) = self.resolve(&task.path) else {
             return false;
         };
-        let Ok(metadata) = tokio::fs::metadata(&path).await else {
-            return false;
-        };
-        if !metadata.is_file() || metadata.len() != task.size {
-            return false;
-        }
-
-        hash_file(&path)
+        hash_file(path, Some(task.size))
             .await
             .is_some_and(|digest| digest.eq_ignore_ascii_case(&task.sha1))
     }
@@ -613,26 +590,40 @@ impl DownloadOps for HttpDownloader {
     }
 }
 
+fn no_source() -> DownloadError {
+    DownloadError::Other("当前下载策略没有可用地址".to_owned())
+}
+
 fn part_path(target: &Path) -> PathBuf {
     let mut name = target.as_os_str().to_owned();
     name.push(".part");
     PathBuf::from(name)
 }
 
-async fn hash_file(path: &Path) -> Option<String> {
-    let mut file = tokio::fs::File::open(path).await.ok()?;
-    let mut hasher = Sha1Hasher::new();
-    let mut buffer = vec![0_u8; VERIFY_BUFFER];
-
-    loop {
-        match file.read(&mut buffer).await {
-            Ok(0) => break,
-            Ok(read) => hasher.update(&buffer[..read]),
-            Err(_) => return None,
+// 一次阻塞任务完成文件检查、读取和摘要计算。逐块使用异步文件 API 时，
+// 每次 read 都要往返线程池，启动时校验数千个资产会产生大量额外调度。
+async fn hash_file(path: PathBuf, expected_size: Option<u64>) -> Option<String> {
+    tokio::task::spawn_blocking(move || {
+        let metadata = std::fs::metadata(&path).ok()?;
+        if !metadata.is_file() || expected_size.is_some_and(|size| size != metadata.len()) {
+            return None;
         }
-    }
-
-    Some(hasher.finish())
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut hasher = Sha1Hasher::new();
+        let mut buffer = vec![0_u8; VERIFY_BUFFER];
+        loop {
+            match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => hasher.update(&buffer[..count]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+        Some(hasher.finish())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// 把 HTTP 状态码转成可分类的错误。
@@ -729,36 +720,5 @@ impl HttpDownloader {
             .map_err(|error| DownloadError::Network(error.to_string()))?;
 
         Ok(HttpResponse { status, body })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{MIRROR_FAILURE_THRESHOLD, MirrorBreaker};
-
-    #[test]
-    fn 连续失败到阈值后熔断() {
-        let breaker = MirrorBreaker::default();
-        for _ in 0..MIRROR_FAILURE_THRESHOLD - 1 {
-            breaker.record_failure();
-        }
-        assert!(!breaker.is_open(), "还没到阈值，不该熔断");
-
-        breaker.record_failure();
-        assert!(breaker.is_open(), "到阈值应当熔断");
-    }
-
-    #[test]
-    fn 中途成功一次就不累计() {
-        // 要的是**连续**失败：偶发一两次不该把镜像拉黑。
-        let breaker = MirrorBreaker::default();
-        for _ in 0..MIRROR_FAILURE_THRESHOLD - 1 {
-            breaker.record_failure();
-        }
-        breaker.record_success();
-        for _ in 0..MIRROR_FAILURE_THRESHOLD - 1 {
-            breaker.record_failure();
-        }
-        assert!(!breaker.is_open());
     }
 }
