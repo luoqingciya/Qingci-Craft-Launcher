@@ -294,3 +294,39 @@ async fn empty_plan_finishes_immediately() {
     assert!(snapshots[0].is_finished());
     assert!((snapshots[0].ratio() - 1.0).abs() < f32::EPSILON);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_snapshots_count_each_completion_exactly_once() {
+    let plan = plan_of((0..512).map(|i| task(&format!("{i}.jar"), 3)).collect());
+    let (events, callback) = collect_progress();
+    let result = execute_plan(
+        &plan,
+        &DownloadOptions::new(16),
+        Arc::new(FakeOps::default()),
+        callback,
+    )
+    .await;
+    assert!(result.is_success());
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), plan.len());
+    for (i, progress) in events.iter().enumerate() {
+        assert_eq!(progress.completed_files, i + 1);
+        assert_eq!(progress.completed_bytes, u64::try_from(i + 1).unwrap() * 3);
+    }
+}
+
+#[tokio::test]
+async fn aborted_worker_cannot_report_success() {
+    let plan = plan_of(vec![task("one.jar", 1), task("two.jar", 2)]);
+    let result = execute_plan(
+        &plan,
+        &DownloadOptions::new(1),
+        Arc::new(FakeOps::default()),
+        |_| {
+            panic!("模拟工作任务中断");
+        },
+    )
+    .await;
+    assert!(!result.is_success());
+    assert_eq!(result.handled(), 1);
+}
