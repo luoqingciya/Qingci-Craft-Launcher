@@ -31,6 +31,9 @@ use crate::verify::Sha1Hasher;
 /// 建立连接的超时。不设整体超时：大文件传输耗时本就不可预估。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// 还有其他来源时限制等待响应头的时间。正文仍可持续下载，不设总时限。
+const FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// 读取本地文件校验时的缓冲区大小。
 const VERIFY_BUFFER: usize = 64 * 1024;
 
@@ -57,6 +60,7 @@ impl HttpDownloader {
     ) -> Result<Self, DownloadError> {
         let client = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(Duration::from_secs(30))
             .user_agent(concat!("QingciCraftLauncher/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|error| DownloadError::Network(error.to_string()))?;
@@ -130,10 +134,7 @@ impl HttpDownloader {
         }
     }
 
-    /// 按下载源的顺序发请求，成功就返回。
-    ///
-    /// 只有「连接失败」或「明确的失败状态」才换下一个地址。重定向是镜像的正常行为
-    /// （reqwest 会自己跟），不能当成失败。
+    // 探测长度等不消费响应体的请求不计入下载来源。
     async fn send_first_ok<F>(
         &self,
         url: &str,
@@ -142,30 +143,16 @@ impl HttpDownloader {
     where
         F: Fn(&reqwest::Client, &str) -> reqwest::RequestBuilder,
     {
-        let mut last_response: Option<reqwest::Response> = None;
-        let mut last_error: Option<DownloadError> = None;
-
-        for candidate in self.candidates(url, None) {
-            match build(&self.client, candidate.as_ref()).send().await {
-                Ok(response) if response.status().is_success() => {
-                    return Ok(response);
-                }
-                Ok(response) => {
-                    // 全部失败时把最后一个响应交回去，让调用方按原有逻辑报错，
-                    // 这样错误信息里才有真实的状态码，而不是一句笼统的「都失败了」。
-                    last_response = Some(response);
-                }
-                Err(error) => {
-                    last_error = Some(DownloadError::Network(error.to_string()));
-                }
+        let mut last = None;
+        let mut urls = self.candidates(url, None).into_iter();
+        while let Some(candidate) = urls.next() {
+            let request = build(&self.client, candidate.as_ref());
+            match send(request, !urls.as_slice().is_empty()).await {
+                Ok(response) => return Ok(response),
+                Err(error) => last = Some(error),
             }
         }
-
-        if let Some(response) = last_response {
-            return Ok(response);
-        }
-
-        Err(last_error.unwrap_or_else(|| DownloadError::Other("没有可用的下载地址".to_owned())))
+        Err(last.unwrap_or_else(no_source))
     }
 
     /// 使用外部提供的客户端创建下载器（便于复用连接池或注入测试配置）。
@@ -210,62 +197,110 @@ impl HttpDownloader {
         Ok(path)
     }
 
-    /// 把文本内容读入内存，用于清单类小文件（版本 JSON、运行时清单等）。
-    ///
-    /// 与 [`DownloadOps::fetch_once`] 的区别：不落盘、不做 SHA-1 校验。
-    /// 需要校验时由调用方拿返回值自行比对——清单文件很小，留在内存里更直接。
+    /// 读取 UTF-8 文本，连接或正文读取失败时尝试其他来源。
     pub async fn fetch_text(&self, url: &str) -> Result<String, DownloadError> {
-        // 与字节下载同样重试：加载器列表、版本清单都走这里，而镜像的元数据端点
-        // 会 302 到 CDN，那些节点偶发 reset——一次失败就报「没有可用版本」太糙了。
-        self.with_retry(|| async { self.fetch_text_once(url).await })
+        self.fetch_text_checked(url, |text| Ok(text.to_owned()))
             .await
     }
 
-    /// 单次尝试：按候选地址取回文本。
-    async fn fetch_text_once(&self, url: &str) -> Result<String, DownloadError> {
-        let response = self
-            .send_first_ok(url, |client, url| client.get(url))
-            .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let code = status.as_u16();
-            return Err(if is_retryable_status(code) {
-                DownloadError::Network(format!("HTTP {code}"))
-            } else {
-                DownloadError::Other(format!("HTTP {code}"))
-            });
-        }
-
-        response
-            .text()
-            .await
-            .map_err(|error| DownloadError::Network(error.to_string()))
-    }
-
-    /// 按默认重试策略执行一次可能因网络抖动的请求。
-    ///
-    /// 只重试 [`DownloadError::Network`]：4xx 与本地 IO 错误重试也没有意义。
-    async fn with_retry<F, Fut, T>(&self, attempt_once: F) -> Result<T, DownloadError>
+    /// 在选定来源前完成解析或摘要校验。即使 HTTP 成功，错误内容也会触发换源。
+    pub async fn fetch_text_checked<T, E>(
+        &self,
+        url: &str,
+        check: impl Fn(&str) -> Result<T, E>,
+    ) -> Result<T, E>
     where
-        F: Fn() -> Fut,
-        Fut: std::future::Future<Output = Result<T, DownloadError>>,
+        E: From<DownloadError>,
+    {
+        self.fetch_checked(url, None, None, &[], |_, bytes| check(decode(&bytes)?))
+            .await
+    }
+
+    /// 构建列表有独立的镜像接口。回调首参指明本次是否为镜像格式。
+    pub async fn fetch_text_pair_checked<T, E>(
+        &self,
+        url: &str,
+        mirror: &str,
+        check: impl Fn(bool, &str) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<DownloadError>,
+    {
+        self.fetch_checked(url, Some(mirror), None, &[], |mirrored, bytes| {
+            check(mirrored, decode(&bytes)?)
+        })
+        .await
+    }
+
+    /// 对需要在内存中验证的构件，在同一轮里尝试所有来源。
+    pub async fn fetch_bytes_checked<T, E>(
+        &self,
+        url: &str,
+        user_agent: &str,
+        check: impl Fn(Vec<u8>) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<DownloadError>,
+    {
+        self.fetch_checked(url, None, Some(user_agent), &[], |_, bytes| check(bytes))
+            .await
+    }
+
+    async fn fetch_checked<T, E>(
+        &self,
+        url: &str,
+        mirror: Option<&str>,
+        user_agent: Option<&str>,
+        headers: &[(&str, &str)],
+        check: impl Fn(bool, Vec<u8>) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<DownloadError>,
     {
         let policy = crate::retry::RetryPolicy::default();
         let mut attempt = 1;
         loop {
-            match attempt_once().await {
-                Ok(value) => return Ok(value),
-                Err(error) => {
-                    let retryable = matches!(error, DownloadError::Network(_));
-                    match policy.delay_for(attempt).filter(|_| retryable) {
-                        Some(delay) => {
-                            tokio::time::sleep(delay).await;
-                            attempt += 1;
+            // 自带请求头可能含仓库凭据，只交给调用方指定的服务。
+            let urls = if headers.is_empty() {
+                self.candidates(url, mirror)
+            } else {
+                vec![Cow::Borrowed(url)]
+            };
+            let paired = urls.len() > 1;
+            let mut reason = None;
+            let mut retry = false;
+            let mut last = None;
+            for candidate in urls {
+                let mirrored = candidate.as_ref() != url || (!paired && is_bmclapi(url));
+                match self
+                    .fetch_bytes_once(&candidate, user_agent, headers, paired && reason.is_none())
+                    .await
+                {
+                    Ok(bytes) => match check(mirrored, bytes) {
+                        Ok(value) => {
+                            self.record_success(url, mirrored, paired, reason);
+                            return Ok(value);
                         }
-                        None => return Err(error),
+                        Err(error) => {
+                            reason = Some("内容校验失败");
+                            last = Some(error);
+                        }
+                    },
+                    Err(error) => {
+                        reason = Some("请求失败");
+                        // 备选源的 404 不能覆盖首选源的限流/超时，避免界面误清加载器。
+                        if !retry || error.is_retryable() {
+                            retry = error.is_retryable();
+                            last = Some(error.into());
+                        }
                     }
                 }
+            }
+            if let Some(delay) = policy.delay_for(attempt).filter(|_| retry) {
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+            } else {
+                return Err(last.unwrap_or_else(|| no_source().into()));
             }
         }
     }
@@ -293,8 +328,6 @@ impl HttpDownloader {
             .send_first_ok(url, |client, url| client.head(url))
             .await?;
 
-        check_status(response.status())?;
-
         // 服务端可以不返回 Content-Length（分块传输）。此时明确失败，
         // 让调用方走兜底，而不是返回 0 让上层误以为文件是空的。
         response
@@ -312,8 +345,6 @@ impl HttpDownloader {
             .await?;
 
         let status = response.status();
-        check_status(status)?;
-
         // 服务端忽略 Range 时返回 200 与完整内容，此时长度就写在 Content-Length 里。
         if status == reqwest::StatusCode::OK {
             return response
@@ -332,37 +363,16 @@ impl HttpDownloader {
             .ok_or_else(|| DownloadError::Other(format!("无法解析 Content-Range：{header}")))
     }
 
-    /// 与 `fetch_text` 相同，但可指定 User-Agent。
-    ///
-    /// Modrinth 要求客户端标明身份，否则可能被限流；而全局改客户端的 UA
-    /// 会影响 Mojang 端点的行为，所以只在需要的地方单独带。
+    /// 直接请求给定地址一次，不换源、不重试。用于 Modrinth、译名库和手动测速。
     pub async fn fetch_text_with_user_agent(
         &self,
         url: &str,
         user_agent: &str,
     ) -> Result<String, DownloadError> {
-        let response = self
-            .send_first_ok(url, |client, url| {
-                client
-                    .get(url)
-                    .header(reqwest::header::USER_AGENT, user_agent)
-            })
+        let bytes = self
+            .fetch_bytes_once(url, Some(user_agent), &[], false)
             .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let code = status.as_u16();
-            return Err(if is_retryable_status(code) {
-                DownloadError::Network(format!("HTTP {code}"))
-            } else {
-                DownloadError::Other(format!("HTTP {code}"))
-            });
-        }
-
-        response
-            .text()
-            .await
-            .map_err(|error| DownloadError::Network(error.to_string()))
+        String::from_utf8(bytes).map_err(|error| DownloadError::Other(error.to_string()))
     }
 
     /// 带额外请求头的文本请求。
@@ -382,54 +392,41 @@ impl HttpDownloader {
         String::from_utf8(bytes).map_err(|error| DownloadError::Other(error.to_string()))
     }
 
-    /// 同上，但返回原始字节（下载文件用）。
+    /// 返回原始字节。带凭据的请求始终只使用指定入口。
     pub async fn fetch_bytes_with_headers(
         &self,
         url: &str,
         user_agent: &str,
         headers: &[(&str, &str)],
     ) -> Result<Vec<u8>, DownloadError> {
-        // 这里**必须重试**：安装器 jar 有 5–8 MB，走的是流式读取，中途被 reset
-        // 时报的是「error decoding response body」——用户第一次装 Forge 失败、
-        // 再点一次就好，正是缺了这一层。
-        self.with_retry(|| async { self.fetch_bytes_once(url, user_agent, headers).await })
+        self.fetch_checked(url, None, Some(user_agent), headers, |_, bytes| Ok(bytes))
             .await
     }
 
-    /// 单次尝试：按候选地址取回全部字节。
     async fn fetch_bytes_once(
         &self,
         url: &str,
-        user_agent: &str,
+        user_agent: Option<&str>,
         headers: &[(&str, &str)],
+        has_backup: bool,
     ) -> Result<Vec<u8>, DownloadError> {
-        let response = self
-            .send_first_ok(url, |client, url| {
-                let mut request = client
-                    .get(url)
-                    .header(reqwest::header::USER_AGENT, user_agent);
-                for (name, value) in headers {
-                    request = request.header(*name, *value);
-                }
-                request
-            })
-            .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let code = status.as_u16();
-            return Err(if is_retryable_status(code) {
-                DownloadError::Network(format!("HTTP {code}"))
-            } else {
-                DownloadError::Other(format!("HTTP {code}"))
-            });
+        let mut request = self.client.get(url);
+        if let Some(agent) = user_agent {
+            request = request.header(reqwest::header::USER_AGENT, agent);
+        } else if has_backup {
+            // 仅清单类文本用默认 UA。某些节点立即返回 200，正文却迟迟传不完。
+            // 限制这一类请求的首选源总时长，安装器和流式文件不受此限制。
+            request = request.timeout(Duration::from_secs(8));
         }
-
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = send(request, has_backup).await?;
         response
             .bytes()
             .await
             .map(|bytes| bytes.to_vec())
-            .map_err(|error| DownloadError::Network(error.to_string()))
+            .map_err(|err| DownloadError::Network(err.to_string()))
     }
 
     /// 主动校验磁盘上的文件是否与期望摘要一致。
@@ -448,10 +445,6 @@ impl HttpDownloader {
     /// 下载到 `.part` 临时文件并校验，不负责重命名。
     ///
     /// 按下载源顺序逐个尝试，**校验失败也会换下一个源**。
-    ///
-    /// 这一点和元数据请求不同：那边 `send_first_ok` 只看连接与状态码就够了，
-    /// 而这里「下到了但摘要不对」只有读完才知道。镜像返回 200 却给错内容时，
-    /// 重试同一个镜像永远得到同一份错文件——换官方重下一遍才是能自愈的路径。
     async fn download_to_part(
         &self,
         task: &DownloadTask,
@@ -464,7 +457,10 @@ impl HttpDownloader {
         let mut reason = None;
         for candidate in urls {
             let is_mirror = candidate.as_ref() != task.url || (!paired && is_bmclapi(&task.url));
-            match self.download_one(&candidate, task, part).await {
+            match self
+                .download_one(&candidate, task, part, paired && reason.is_none())
+                .await
+            {
                 Ok(()) => {
                     self.record_success(&task.url, is_mirror, paired, reason);
                     return Ok(());
@@ -497,24 +493,9 @@ impl HttpDownloader {
         url: &str,
         task: &DownloadTask,
         part: &Path,
+        has_backup: bool,
     ) -> Result<(), DownloadError> {
-        let response = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|error| DownloadError::Network(error.to_string()))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let code = status.as_u16();
-            return Err(if is_retryable_status(code) {
-                DownloadError::Network(format!("HTTP {code}"))
-            } else {
-                DownloadError::Other(format!("HTTP {code}"))
-            });
-        }
-
+        let response = send(self.client.get(url), has_backup).await?;
         let mut file = tokio::fs::File::create(part)
             .await
             .map_err(|error| DownloadError::Io(error.to_string()))?;
@@ -592,6 +573,26 @@ impl DownloadOps for HttpDownloader {
 
 fn no_source() -> DownloadError {
     DownloadError::Other("当前下载策略没有可用地址".to_owned())
+}
+
+async fn send(
+    request: reqwest::RequestBuilder,
+    has_backup: bool,
+) -> Result<reqwest::Response, DownloadError> {
+    let response = if has_backup {
+        tokio::time::timeout(FIRST_RESPONSE_TIMEOUT, request.send())
+            .await
+            .map_err(|_| DownloadError::Network("等待响应超时".to_owned()))?
+    } else {
+        request.send().await
+    }
+    .map_err(|error| DownloadError::Network(error.to_string()))?;
+    check_status(response.status())?;
+    Ok(response)
+}
+
+fn decode(bytes: &[u8]) -> Result<&str, DownloadError> {
+    std::str::from_utf8(bytes).map_err(|error| DownloadError::Other(error.to_string()))
 }
 
 fn part_path(target: &Path) -> PathBuf {
@@ -692,10 +693,10 @@ impl HttpDownloader {
         bearer: Option<&str>,
         body: RequestBody<'_>,
     ) -> Result<HttpResponse, DownloadError> {
-        let url = self.source.rewrite(url);
+        // 认证等协议请求始终直连调用方指定的服务。
         let mut request = match method {
-            HttpMethod::Get => self.client.get(url.as_ref()),
-            HttpMethod::Post => self.client.post(url.as_ref()),
+            HttpMethod::Get => self.client.get(url),
+            HttpMethod::Post => self.client.post(url),
         };
 
         if let Some(token) = bearer {
