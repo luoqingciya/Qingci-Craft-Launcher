@@ -79,7 +79,12 @@ pub struct StageReport {
 
 /// 从安装器 jar 里读出 `install_profile.json`。
 pub fn read_install_profile(installer: &Path) -> Result<String, ForgeError> {
-    let file = std::fs::File::open(installer)?;
+    read_profile_from(std::fs::File::open(installer)?)
+}
+
+pub(crate) fn read_profile_from(
+    file: impl std::io::Read + std::io::Seek,
+) -> Result<String, ForgeError> {
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|error| ForgeError::Installer(format!("安装器不是有效的 jar：{error}")))?;
     let mut entry = archive
@@ -244,8 +249,7 @@ pub(crate) fn coordinate_path(coordinate: &str) -> Result<String, ForgeError> {
 
 /// 把清单里的构件备齐到 `<game_dir>/libraries/`。
 ///
-/// 幂等：已存在的文件跳过。**不校验摘要**——install_profile 里没给 sha1，
-/// 而安装器在离线模式下自己也不校验，我们多校验一次只会引入不一致。
+/// 带摘要的构件在复用缓存、选择下载源时都要校验。
 pub async fn stage_prerequisites(
     downloader: &HttpDownloader,
     installer: &Path,
@@ -257,7 +261,11 @@ pub async fn stage_prerequisites(
 
     for item in plan {
         let target = game_dir.join("libraries").join(&item.path);
-        if target.is_file() {
+        if target.is_file()
+            && item.sha1.as_ref().is_none_or(|expected| {
+                std::fs::read(&target).is_ok_and(|data| qcl_net::verify_sha1(expected, &data))
+            })
+        {
             report.ready += 1;
             continue;
         }
@@ -268,17 +276,19 @@ pub async fn stage_prerequisites(
         let mut last_error = None;
         let mut written = false;
         for url in &item.urls {
-            match downloader.fetch_bytes_with_headers(url, &agent, &[]).await {
-                Ok(bytes) => {
-                    // 摘要不符就换下一个源，而不是直接失败：镜像返回 200 却给错内容时，
-                    // 重试同一个镜像永远拿到同一份错文件（与 qcl-net 的回落策略一致）。
+            match downloader
+                .fetch_bytes_checked(url, &agent, |bytes| {
                     if let Some(expected) = &item.sha1
                         && !qcl_net::verify_sha1(expected, &bytes)
                     {
-                        last_error = Some(format!("{url} → SHA-1 不匹配（期望 {expected}）"));
-                        continue;
+                        return Err(qcl_net::DownloadError::Checksum(item.path.clone()));
                     }
-                    std::fs::write(&target, &bytes)?;
+                    Ok(bytes)
+                })
+                .await
+            {
+                Ok(bytes) => {
+                    qcl_net::write_atomic(&target, &bytes)?;
                     written = true;
                     break;
                 }
