@@ -23,7 +23,7 @@
 ### 1.2 非目标（明确排除，避免范围蔓延）
 
 1. **不实现任何绕过正版验证的功能**。离线模式仅用于无网络环境与本地开发，UI 上必须显式标注"离线模式"。
-2. **不分发 Minecraft 客户端本体、库文件、资源文件**。全部在运行时从官方端点下载。
+2. **不分发 Minecraft 客户端本体、库文件、资源文件**。由启动器在运行时按下载源设置获取。
 3. 不自建 Mod 分发站、不运营整合包仓库（仅消费 Modrinth / CurseForge 公开 API）。
 4. 不做游戏内注入（Mod 运行是 loader 的职责，启动器只负责拼装 classpath 与参数）。
 5. 不做游戏内叠加层（Overlay）、不修改客户端 jar。
@@ -31,7 +31,7 @@
 ### 1.3 合规基线
 
 - 遵循 Minecraft EULA 与 Mojang 关于第三方启动器的公开指引。
-- 只调用官方公开端点：`piston-meta.mojang.com`、`resources.download.minecraft.net`、`api.minecraftservices.com`、`launchermeta.mojang.com`。
+- 账号登录只访问对应的官方服务。游戏与加载器下载可按设置使用 BMCLAPI，见第 3.5 节。
 - 项目沿用已有 `LICENSE`（GPL-3.0）。依赖许可证由 `cargo-deny` 白名单管控；Tauri 生态（Apache-2.0 / MIT）与 GPLv3 兼容，无需特殊处理。
 
 ### 1.4 已确认决策（2026-10-24）
@@ -129,8 +129,8 @@
 
 ### 3.3 一次启动的数据流
 
-1. 读取本地 `version_manifest` 缓存 → 条件请求（`If-None-Match`）校验更新。
-2. 取目标版本 `version.json`（缓存至 `versions/<id>/<id>.json`）。
+1. 桌面端异步拉取版本清单。启动已选版本时优先读取本地元数据，已合并的 Fabric 版本可直接使用。
+2. 缺少原版元数据时按清单下载，通过 SHA-1 校验后将原始 JSON 缓存至 `versions/<id>/<id>.json`，保留 `downloads.client_mappings`。
 3. 解析 `libraries`：逐条求值 `rules`（os.name / os.arch / os.version / features）→ 过滤出当前平台所需库。
 4. 解压 `classifiers` 中的 natives 到 `versions/<id>/natives/`（排除 `META-INF/`）。
 5. 校验 `assets`：按 `assetIndex` 拉取索引 → 并发下载缺失对象到 `assets/objects/<前2位>/<hash>`。
@@ -147,6 +147,20 @@
 **事件**：`download://progress`（`{task_id, phase, current, total, bytes_per_sec}`）、`launch://state`（`installing | launching | running | exited`）、`log://line`（`{stream, line}`）
 
 约定：所有命令返回 `Result<T, AppError>`，`AppError` 序列化为 `{code, message, detail}`，前端按 `code` 做本地化，不解析英文消息。
+
+### 3.5 下载源与实例目录的配置及 IPC
+
+全局设置 `downloadSource` 保存在 `settings.json`，由 `get_settings` 和 `save_settings` 读写。
+缺省或传入 `null` 使用 `auto`，先试原站。显式 `official` 禁用自动切换到 BMCLAPI，
+`bmclapi` 优先镜像，无法识别的字符串按 `official` 处理。
+有备选源时，首选源响应头最多等待 5 秒。清单类文本从请求到读完正文最多 8 秒，大文件传输不设总时限。换源成功后，同组资源在随后 60 秒内优先使用备选。
+分组依据原始 URL 前缀，Forge 和 NeoForge 的构建列表各自独立成组。
+
+| 接口 | 数据与行为 |
+|---|---|
+| `test_download_sources` | 手动触发，并行向原站和 BMCLAPI 请求版本清单，合计最多等待 8 秒。按原站、镜像顺序返回两项 `{ source, elapsedMs, error }`，成功时 `error` 为 `null`。不换源、不改设置或自动选源状态。 |
+| `install-progress` 事件与 `install_game_version` 返回值 | 顶层字段 `source` 记录本次任务累计成功使用过的入口，取 `official`、`bmclapi`、`mixed` 或 `null`。本地命中不计入，入口可能重定向到其他 CDN。`fallback` 为换源原因或 `null`。 |
+| `get_settings` 的 `instances[].canDeleteFiles` | 表示是否可选择连文件夹删除。调用 `delete_instance` 时 `deleteFiles` 默认关闭。传 `true` 时后端重新检查目录归属和重叠情况。无 `.qcl-instance` 标记的旧实例只能移除记录。 |
 
 ---
 
@@ -171,7 +185,7 @@
 | 进度 | 聚合字节级进度，200 ms 节流上报，避免 IPC 洪泛 |
 | 磁盘预检 | 启动前校验剩余空间 ≥ 预估下载量 × 1.2 |
 | 原子性 | 先写 `.part` 临时文件，校验通过后 `rename` |
-| 镜像 | 预留 `download_source` 抽象（官方 / BMCLAPI），首版只实现官方 |
+| 镜像 | 自动选择、仅官方或 BMCLAPI 镜像优先，具体行为见第 3.5 节 |
 
 ### 4.3 Java 运行时管理
 
