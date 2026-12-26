@@ -114,6 +114,7 @@ if (!("__TAURI_INTERNALS__" in window)) {
           case "check_mod_updates":
             return {
               updates: [],
+              failed: [],
               incompatible: [
                 { fileName: "fabric-api-0.140.2+26.3.jar", projectId: "P7dR8mSH" },
               ],
