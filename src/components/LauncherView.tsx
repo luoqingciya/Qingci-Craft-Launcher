@@ -483,7 +483,6 @@ export function LauncherView({
         progress={progress}
         message={message}
         error={error}
-        mirrored={settings?.downloadSource === "bmclapi"}
         onDismissMessage={onDismissMessage}
         onDismissError={onDismissError}
       />

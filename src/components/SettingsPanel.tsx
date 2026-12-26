@@ -1,8 +1,14 @@
 import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 
-import type { InstallProgressEvent, JavaOption, SettingsInput, SettingsView } from "../api";
-import { phaseLabel } from "../lib/format";
+import {
+  testDownloadSources,
+  type DownloadSource,
+  type JavaOption,
+  type SettingsInput,
+  type SettingsView,
+  type SourceTestResult,
+} from "../api";
 import { ExternalLink } from "./ExternalLink";
 
 /** 表单草稿。内存用字符串保存，才能表示「留空 = 官方默认」。 */
@@ -11,7 +17,7 @@ interface Draft {
   playerName: string;
   memory: string;
   javaPath: string;
-  downloadSource: string;
+  downloadSource: DownloadSource;
   installerProxy: string;
 }
 
@@ -143,7 +149,7 @@ export function SettingsPanel({
       playerName: draft.playerName.trim(),
       memoryMb,
       javaPath: draft.javaPath.trim() === "" ? null : draft.javaPath.trim(),
-      downloadSource: draft.downloadSource === "bmclapi" ? "bmclapi" : null,
+      downloadSource: draft.downloadSource === "auto" ? null : draft.downloadSource,
       installerProxy: draft.installerProxy.trim() === "" ? null : draft.installerProxy.trim(),
     });
   }
@@ -466,23 +472,12 @@ export function SettingsPanel({
           </div>
         </div>
 
-        <GroupHeading title="下载" hint="游戏文件的来源；内容仍逐个校验官方 SHA-1" />
-        {/* 下载源 */}
+        <GroupHeading title="下载" hint="适用于游戏文件和部分加载器资源，不影响微软登录和 Modrinth" />
         <div className="lg:col-span-2">
-          <label htmlFor="download-source" className="text-[var(--color-text-secondary)]">
-            下载源
-          </label>
-          <select
-            id="download-source"
-            value={draft.downloadSource}
-            onChange={(event) =>
-              setDraft((c) => ({ ...c, downloadSource: event.target.value }))
-            }
-            className="mt-1 w-full rounded border border-[var(--color-border-subtle)] bg-[var(--color-surface)] px-2.5 py-2 text-[13px]"
-          >
-            <option value="official">Mojang 官方</option>
-            <option value="bmclapi">BMCLAPI 镜像（国内更快）</option>
-          </select>
+          <DownloadSourcePicker
+            source={draft.downloadSource}
+            onChange={(downloadSource) => setDraft((current) => ({ ...current, downloadSource }))}
+          />
           <div className="mt-3">
             <label
               htmlFor="installer-proxy"
@@ -500,19 +495,9 @@ export function SettingsPanel({
               className="mt-1 w-full rounded border border-[var(--color-border-subtle)] bg-[var(--color-surface)] px-2.5 py-2 text-[13px]"
             />
             <p className="mt-1.5 text-[12px] text-[var(--color-text-muted)]">
-              只影响 1.12.2 及更早版本：那代仍要起官方安装器，它会探测 Mojang
-              主机并校验证书。1.13 起的 Forge / NeoForge 走自研安装流程，
-              除 Mojang mappings 外全部本地执行，mappings 也走下载源镜像，
-              不需要代理。
+              通常留空。仅在旧版 Forge（1.12.2 及更早）安装器需要代理时填写，不影响下载源。
             </p>
           </div>
-          {draft.downloadSource === "bmclapi" && (
-            <p className="mt-1.5 text-[12px] text-[var(--color-text-muted)]">
-              下载由{" "}
-              <ExternalLink href="https://bmclapidoc.bangbang93.com/">BMCLAPI</ExternalLink>{" "}
-              提供镜像。游戏文件仍逐个校验官方 SHA-1，镜像只改变从哪里取，不改变校验标准。
-            </p>
-          )}
         </div>
 
         <GroupHeading title="Java" hint="用于启动游戏和安装 Forge / NeoForge" />
@@ -586,44 +571,84 @@ export function SettingsPanel({
   );
 }
 
-/** 安装进度条。阶段切换时文字随之变化，避免把两个阶段的百分比混为一谈。 */
-export function InstallProgressBar({
-  progress,
-  mirrored = false,
+/** 只有用户主动点击才访问两个源，结果只供参考，不能覆盖手动选择。 */
+function DownloadSourcePicker({
+  source,
+  onChange,
 }: {
-  progress: InstallProgressEvent;
-  /**
-   * 下载是否走 BMCLAPI 镜像。
-   *
-   * 不是装饰：BMCLAPI 的使用协议第 3 条要求「所有使用 BMCLAPI 的程序必需在
-   * 下载界面或其他可视部分标明来源」。只在设置页标注不够——用户不去设置页就
-   * 永远看不到，所以这里跟着进度条一起显示。
-   */
-  mirrored?: boolean;
+  source: DownloadSource;
+  onChange: (source: DownloadSource) => void;
 }) {
+  const [testing, setTesting] = useState(false);
+  const [results, setResults] = useState<SourceTestResult[]>([]);
+  const [error, setError] = useState<string | null>(null);
+
+  async function testSources() {
+    setTesting(true);
+    setResults([]);
+    setError(null);
+    try {
+      setResults(await testDownloadSources());
+    } catch (cause: unknown) {
+      setError(String(cause));
+    } finally {
+      setTesting(false);
+    }
+  }
+
   return (
-    <div className="mt-2">
-      <div className="flex items-center justify-between text-[12px] text-[var(--color-text-secondary)]">
-        <span>
-          {`${
-            progress.phase === "loader" ? "正在安装" : "正在下载"
-          }${phaseLabel(progress.phase)} ${progress.completed}/${progress.total}`}
-        </span>
-        <span>{progress.percent}%</span>
+    <div>
+      <label htmlFor="download-source" className="text-[var(--color-text-secondary)]">
+        下载源
+      </label>
+      <div className="mt-1 flex gap-2">
+        <select
+          id="download-source"
+          value={source}
+          onChange={(event) => onChange(event.target.value as DownloadSource)}
+          className="min-w-0 flex-1 rounded border border-[var(--color-border-subtle)] bg-[var(--color-surface)] px-2.5 py-2"
+        >
+          <option value="auto">自动选择（推荐）</option>
+          <option value="official">仅官方</option>
+          <option value="bmclapi">BMCLAPI 镜像优先</option>
+        </select>
+        <button
+          type="button"
+          onClick={() => void testSources()}
+          disabled={testing}
+          aria-describedby="source-test-hint"
+          className="shrink-0 rounded border border-[var(--color-border-subtle)] px-3 py-1.5 hover:bg-[var(--color-accent-soft)] disabled:opacity-40"
+        >
+          {testing ? "测试中…" : "测试下载源"}
+        </button>
       </div>
-      <div className="mt-1.5 h-2 overflow-hidden rounded bg-[var(--color-border-subtle)]">
-        <div
-          className="h-full bg-[var(--color-accent)] transition-[width] duration-200"
-          style={{ width: `${progress.percent}%` }}
-        />
+      <p className="mt-1.5 text-[12px] leading-relaxed text-[var(--color-text-secondary)]">
+        {source === "official" ? (
+          "下载时始终使用官方源，连接失败也不会切换到镜像。"
+        ) : (
+          <>
+            {source === "auto" ? "先用官方源，下载失败时尝试 " : "优先使用 "}
+            <ExternalLink href="https://bmclapidoc.bangbang93.com/">BMCLAPI</ExternalLink>
+            {source === "auto" ? " 镜像。切换成功后，同类文件会暂时优先用镜像。" : " 镜像，镜像不可用时改用官方源。"}
+          </>
+        )}
+      </p>
+      <p id="source-test-hint" className="mt-1 text-[12px] text-[var(--color-text-muted)]">
+        点击测试会分别从官方和 BMCLAPI 读取版本清单。耗时仅供参考，不会更改下载源。
+      </p>
+      <div aria-live="polite" className="text-[12px]">
+        {error && <p className="mt-1 break-all text-[var(--color-danger)]">测试失败：{error}</p>}
+        {results.map((result) => (
+          <p key={result.source} className="mt-1 break-all text-[var(--color-text-secondary)]">
+            {result.source === "official" ? "官方" : "BMCLAPI"} ·{" "}
+            {result.error === null ? (
+              <span className="tabular-nums">{result.elapsedMs} ms</span>
+            ) : (
+              <span className="text-[var(--color-danger)]">连接失败：{result.error}</span>
+            )}
+          </p>
+        ))}
       </div>
-      {mirrored && (
-        <p className="mt-1 text-[11px] text-[var(--color-text-muted)]">
-          下载源：
-          <ExternalLink href="https://bmclapidoc.bangbang93.com/">BMCLAPI</ExternalLink>
-          镜像
-        </p>
-      )}
     </div>
   );
 }

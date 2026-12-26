@@ -20,15 +20,12 @@ export function StatusStack({
   progress,
   message,
   error,
-  mirrored,
   onDismissMessage,
   onDismissError,
 }: {
   progress: InstallProgressEvent | null;
   message: string | null;
   error: string | null;
-  /** 下载是否走 BMCLAPI 镜像；走的话必须标注来源（使用协议要求）。 */
-  mirrored: boolean;
   onDismissMessage: () => void;
   onDismissError: () => void;
 }) {
@@ -46,7 +43,7 @@ export function StatusStack({
         <div className="status-enter pointer-events-none rounded-xl border border-[var(--color-border-subtle)] bg-[var(--color-surface-raised)] p-2.5 shadow-[0_16px_40px_-16px_rgba(0,0,0,0.45)]">
           <div className="flex items-baseline justify-between gap-2">
             <span className="text-[12px] text-[var(--color-text-secondary)]">
-              正在下载{phaseLabel(progress.phase)} {progress.completed}/{progress.total}
+              {progress.phase === "loader" ? "正在安装" : "正在下载"}{phaseLabel(progress.phase)} {progress.completed}/{progress.total}
             </span>
             <span className="font-mono text-[12px] tabular-nums text-[var(--color-text-primary)]">
               {progress.percent}%
@@ -58,11 +55,14 @@ export function StatusStack({
               style={{ width: `${Math.min(100, Math.max(0, progress.percent))}%` }}
             />
           </div>
-          {mirrored && (
+          {progress.source && (
             <p className="mt-2 text-[11px] text-[var(--color-text-muted)]">
-              下载源：
-              <ExternalLink href="https://bmclapidoc.bangbang93.com/">BMCLAPI</ExternalLink>
-              镜像
+              已使用{progress.source !== "bmclapi" && "原站"}
+              {progress.source === "mixed" && "和"}
+              {progress.source !== "official" && (
+                <ExternalLink href="https://bmclapidoc.bangbang93.com/">BMCLAPI</ExternalLink>
+              )}
+              {progress.fallback && `（${progress.fallback}，已换源）`}
             </p>
           )}
         </div>

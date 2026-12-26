@@ -41,6 +41,30 @@ const settings: api.SettingsView = {
   downloadSource: "auto", instances: [], activeInstance: "默认",
 };
 
+it("换源保存后重查清单和加载器，过期请求不能覆盖新源的结果", async () => {
+  vi.mocked(api.getSettings).mockResolvedValue(settings);
+  vi.mocked(api.saveSettings).mockResolvedValue({ ...settings, downloadSource: "official" });
+  let failOldRequest!: (error: Error) => void;
+  vi.mocked(api.listVersions)
+    .mockReturnValueOnce(new Promise((_, reject) => { failOldRequest = reject; }))
+    .mockResolvedValueOnce([{ id: "1.20.1", type: "release", releaseTime: "2023-06-12" }]);
+
+  render(<App />);
+  expect(await screen.findByRole("button", { name: /^启动游戏/ })).toBeEnabled();
+  await userEvent.click(screen.getByRole("tab", { name: "设置" }));
+  await userEvent.selectOptions(screen.getByLabelText("下载源"), "official");
+  await userEvent.click(screen.getByRole("button", { name: "保存" }));
+  await screen.findByText("设置已保存");
+  expect(api.listVersions).toHaveBeenCalledTimes(2);
+  expect(api.listLoaders).toHaveBeenCalledTimes(2);
+  expect(api.listLoaders).toHaveBeenLastCalledWith("1.20.1", "forge");
+
+  await userEvent.click(screen.getByRole("tab", { name: "启动" }));
+  await act(async () => failOldRequest(new Error("旧源连接失败")));
+  expect(screen.getByText(/正式版 · 2023-06-12/)).toBeInTheDocument();
+  expect(screen.queryByText(/旧源连接失败/)).not.toBeInTheDocument();
+});
+
 it("实例记录已移除但目录清理失败时，同步当前实例并保留错误提示", async () => {
   const remaining: api.InstanceView = {
     name: "默认", gameDir: "/game", isDefaultDir: true, active: true,

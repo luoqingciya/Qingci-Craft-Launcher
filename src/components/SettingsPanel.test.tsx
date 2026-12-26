@@ -7,12 +7,14 @@ import userEvent from "@testing-library/user-event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { JavaOption, SettingsView } from "../api";
-import { InstallProgressBar, SettingsPanel } from "./SettingsPanel";
+import { testDownloadSources, type JavaOption, type SettingsView } from "../api";
+import { SettingsPanel } from "./SettingsPanel";
 
+vi.mock("../api", () => ({ testDownloadSources: vi.fn() }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 
 beforeEach(() => {
+  vi.mocked(testDownloadSources).mockReset();
   vi.mocked(open).mockReset();
 });
 
@@ -29,7 +31,7 @@ function settings(overrides: Partial<SettingsView> = {}): SettingsView {
     selectedVersion: null,
     loaderVersion: null,
     loaderKind: null,
-    downloadSource: "official",
+    downloadSource: "auto",
     instances: [{ name: "默认", gameDir: "C:\\games\\qcl", isDefaultDir: false, active: true, selectedVersion: null, loaderVersion: null, loaderKind: null }],
     activeInstance: "默认",
     ...overrides,
@@ -241,87 +243,68 @@ describe("SettingsPanel", () => {
 
     expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ gameDir: null }));
   });
+});
 
-  it("下载源默认是官方，选中镜像后提交 bmclapi", async () => {
+describe("下载源", () => {
+  it("默认自动选择，选择镜像后只改下载源", async () => {
     const onSave = renderPanel();
-
     const select = screen.getByLabelText("下载源");
-    expect(select).toHaveValue("official");
+    expect(select).toHaveValue("auto");
+    expect(screen.getByRole("link", { name: "BMCLAPI" })).toBeInTheDocument();
 
     await userEvent.selectOptions(select, "bmclapi");
+    expect(screen.getByText(/镜像不可用时改用官方源/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "保存" }));
 
-    // 只有非默认值才进配置：默认值写进文件会让「改回默认」变得看不出来。
-    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ downloadSource: "bmclapi" }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ downloadSource: "bmclapi", gameDir: null }));
   });
 
-  it("选官方时提交 null 而不是字符串", async () => {
-    const onSave = renderPanel({ downloadSource: "bmclapi" });
-
+  it("显式选择仅官方会保存 official，测试前不访问镜像", async () => {
+    const onSave = renderPanel();
     await userEvent.selectOptions(screen.getByLabelText("下载源"), "official");
+    expect(screen.getByText(/不会切换到镜像/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ downloadSource: "official" }));
+    expect(testDownloadSources).not.toHaveBeenCalled();
+  });
 
+  it("改回自动选择时提交 null", async () => {
+    const onSave = renderPanel({ downloadSource: "bmclapi" });
+    await userEvent.selectOptions(screen.getByLabelText("下载源"), "auto");
+    await userEvent.click(screen.getByRole("button", { name: "保存" }));
     expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ downloadSource: null }));
   });
 
-  it("只在选中镜像时才标注 BMCLAPI 来源", async () => {
-    // BMCLAPI 的使用条款要求在使用处标注来源。
+  it("点击测试才请求两个源，分别显示成功和失败，不改动设置", async () => {
+    vi.mocked(testDownloadSources).mockResolvedValue([
+      { source: "official", elapsedMs: 5000, error: "超时" },
+      { source: "bmclapi", elapsedMs: 126, error: null },
+    ]);
+    const onSave = renderPanel({ downloadSource: "official" });
+    expect(testDownloadSources).not.toHaveBeenCalled();
+    const button = screen.getByRole("button", { name: "测试下载源" });
+    expect(button).toHaveAccessibleDescription(/官方和 BMCLAPI/);
+    await userEvent.click(button);
+
+    expect(testDownloadSources).toHaveBeenCalledOnce();
+    expect(await screen.findByText("126 ms")).toBeInTheDocument();
+    expect(screen.getByText(/连接失败：超时/)).toBeInTheDocument();
+    expect(screen.getByLabelText("下载源")).toHaveValue("official");
+    expect(screen.getByRole("button", { name: "保存" })).toBeDisabled();
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("测试命令失败后可重新测试", async () => {
+    vi.mocked(testDownloadSources).mockRejectedValueOnce("服务不可用").mockResolvedValueOnce([
+      { source: "official", elapsedMs: 201, error: null },
+    ]);
     renderPanel();
-    expect(screen.queryByRole("link", { name: "BMCLAPI" })).toBeNull();
-
-    await userEvent.selectOptions(screen.getByLabelText("下载源"), "bmclapi");
-    expect(screen.getByRole("link", { name: "BMCLAPI" })).toBeInTheDocument();
-  });
-});
-
-describe("InstallProgressBar", () => {
-  it("显示阶段中文名与文件计数", () => {
-    render(
-      <InstallProgressBar progress={{ phase: "assets", completed: 515, total: 5147, percent: 10 }} />,
-    );
-
-    expect(screen.getByText("正在下载资产 515/5147")).toBeInTheDocument();
-    expect(screen.getByText("10%")).toBeInTheDocument();
-  });
-
-  it("版本文件阶段用另一个标签", () => {
-    render(
-      <InstallProgressBar
-        progress={{ phase: "versionFiles", completed: 76, total: 76, percent: 100 }}
-      />,
-    );
-
-    expect(screen.getByText("正在下载版本文件 76/76")).toBeInTheDocument();
-    expect(screen.getByText("100%")).toBeInTheDocument();
-  });
-
-  it("加载器阶段不是「下载」，按步骤数计", () => {
-    // processor 是本地执行的独立 JVM，说「正在下载加载器」会误导。
-    render(
-      <InstallProgressBar
-        progress={{ phase: "loader", completed: 3, total: 6, percent: 50 }}
-      />,
-    );
-
-    expect(screen.getByText("正在安装加载器 3/6")).toBeInTheDocument();
-    expect(screen.getByText("50%")).toBeInTheDocument();
-  });
-});
-
-describe("InstallProgressBar 的来源标注", () => {
-  const progress = { phase: "assets" as const, completed: 10, total: 100, percent: 10 };
-
-  it("走镜像时在下载界面标出 BMCLAPI", () => {
-    // BMCLAPI 使用协议第 3 条：使用它的程序必须在下载界面或其他可视部分标明来源。
-    render(<InstallProgressBar progress={progress} mirrored />);
-
-    expect(screen.getByRole("link", { name: "BMCLAPI" })).toBeInTheDocument();
-  });
-
-  it("官方源不标", () => {
-    render(<InstallProgressBar progress={progress} />);
-
-    expect(screen.queryByRole("link", { name: "BMCLAPI" })).toBeNull();
+    const button = screen.getByRole("button", { name: "测试下载源" });
+    await userEvent.click(button);
+    expect(await screen.findByText(/测试失败：服务不可用/)).toBeInTheDocument();
+    await userEvent.click(button);
+    expect(await screen.findByText("201 ms")).toBeInTheDocument();
+    expect(screen.queryByText(/服务不可用/)).not.toBeInTheDocument();
   });
 });
 

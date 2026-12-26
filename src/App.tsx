@@ -178,32 +178,34 @@ export default function App() {
     [selected, loaderKind, persistSelection]
   );
 
-  /** 重新拉一次版本清单（版本选择器里的「重试」）。 */
-  const reloadVersions = useCallback(async () => {
-    setState({ status: "loading" });
-    try {
-      setState({ status: "ready", versions: await listVersions() });
-    } catch (cause: unknown) {
-      setState({ status: "failed", message: String(cause) });
-    }
+  // 启动、切换实例和换源的请求可能交错完成，只接受最新清单。
+  const versionRequest = useRef(0);
+  const requestVersions = useCallback(() => {
+    const request = ++versionRequest.current;
+    void listVersions().then(
+      (versions) => {
+        if (versionRequest.current === request) {
+          setState({ status: "ready", versions });
+        }
+      },
+      (cause: unknown) => {
+        if (versionRequest.current === request) {
+          setState({ status: "failed", message: String(cause) });
+        }
+      }
+    );
   }, []);
+
+  const reloadVersions = useCallback(() => {
+    setState({ status: "loading" });
+    void requestVersions();
+  }, [requestVersions]);
 
   // 初始数据：版本清单、设置、运行状态。
   useEffect(() => {
     let cancelled = false;
 
-    listVersions()
-      .then((versions) => {
-        if (!cancelled) {
-          setState({ status: "ready", versions });
-        }
-      })
-      .catch((cause: unknown) => {
-        if (!cancelled) {
-          setState({ status: "failed", message: String(cause) });
-        }
-      });
-
+    void requestVersions();
     getSettings()
       .then((view) => {
         if (cancelled) {
@@ -245,8 +247,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-    // loadLoaders 用 useCallback([]) 声明，引用稳定，不会让 effect 重跑。
-  }, [loadLoaders]);
+  }, [loadLoaders, requestVersions]);
 
   // 事件订阅。监听是异步注册的，因此要先判断是否已卸载再决定保留还是立刻注销。
   useEffect(() => {
@@ -306,13 +307,17 @@ export default function App() {
         beginSection(`实例「${saved.activeInstance}」已更改游戏目录`);
         setError(null);
       }
+      if (saved.downloadSource !== settings?.downloadSource) {
+        reloadVersions();
+        retryLoaders();
+      }
       showMessage("设置已保存");
     } catch (cause: unknown) {
       setSettingsError(String(cause));
     } finally {
       setSavingSettings(false);
     }
-  }, [showMessage, settings, beginSection]);
+  }, [showMessage, settings, reloadVersions, retryLoaders, beginSection]);
 
   /**
    * 重新数一遍当前实例的模组。
@@ -471,9 +476,13 @@ export default function App() {
     setProgress(null);
     try {
       const summary = await installGameVersion(selected, loader === "" ? null : loader, loaderKind);
+      const source = summary.source === "mixed" ? "原站和 BMCLAPI"
+        : summary.source === "bmclapi" ? "BMCLAPI" : summary.source === "official" ? "原站" : null;
       showMessage(
         `${summary.version} 已就绪：版本文件 ${summary.downloaded} 个下载 / ${summary.skipped} 个跳过，` +
-          `资产 ${summary.assets} 个，natives ${summary.natives} 个`,
+          `资产 ${summary.assets} 个，natives ${summary.natives} 个` +
+          (source ? `。已使用${source}` : "") +
+          (summary.fallback ? `（${summary.fallback}，已换源）` : ""),
       );
     } catch (cause: unknown) {
       const text = String(cause);
@@ -547,7 +556,7 @@ export default function App() {
       loaderBusy={loaderBusy}
       loaderError={loaderError}
       onRetryLoaders={retryLoaders}
-      onRetryVersions={() => void reloadVersions()}
+      onRetryVersions={reloadVersions}
       busy={busy}
       progress={progress}
       status={status}
