@@ -292,7 +292,25 @@ describe("LauncherView", () => {
     expect(screen.queryByText("游戏目录")).not.toBeInTheDocument();
   });
 
-  it("主题按钮在深色/浅色之间切换", async () => {
+  it("主题按钮在深色/浅色之间切换", async ({ onTestFinished }) => {
+    const saved = localStorage.getItem("qcl-theme");
+    const root = document.documentElement;
+    const previousTheme = root.dataset.theme;
+    onTestFinished(() => {
+      if (saved === null) {
+        localStorage.removeItem("qcl-theme");
+      } else {
+        localStorage.setItem("qcl-theme", saved);
+      }
+      if (previousTheme === undefined) {
+        delete root.dataset.theme;
+      } else {
+        root.dataset.theme = previousTheme;
+      }
+    });
+
+    // 初始主题由用例指定，不依赖系统或 jsdom 的配色偏好。
+    localStorage.setItem("qcl-theme", "dark");
     renderView();
 
     await userEvent.click(screen.getByRole("button", { name: "切换到浅色模式" }));
