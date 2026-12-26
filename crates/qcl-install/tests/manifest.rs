@@ -9,7 +9,9 @@
 use std::path::PathBuf;
 
 use qcl_core::version::{VersionManifest, VersionType};
-use qcl_install::{ManifestError, fetch_manifest_from, fetch_meta, resolve_version};
+use qcl_install::{
+    ManifestError, fetch_manifest_from, fetch_meta, meta_path, read_meta, resolve_version,
+};
 use qcl_net::{HttpDownloader, hex_sha1};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
@@ -71,6 +73,21 @@ async fn fetches_and_parses_the_manifest() {
     assert_eq!(manifest.versions.len(), 2);
     assert_eq!(manifest.latest.release, "1.20.1");
     assert_eq!(manifest.versions[0].version_type, VersionType::Snapshot);
+}
+
+#[tokio::test]
+async fn empty_manifest_is_not_counted_as_a_working_source() {
+    let dir = TempDir::new().unwrap();
+    let client = downloader(&dir);
+    let server = MockServer::start().await;
+    let body = r#"{"latest":{"release":"1.20.1","snapshot":"26.3"},"versions":[]}"#;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+    let result = fetch_manifest_from(&client, &server.uri()).await;
+    assert!(matches!(result, Err(ManifestError::Empty)));
+    assert_eq!(client.source_usage().label(), None);
 }
 
 #[tokio::test]
@@ -158,6 +175,9 @@ async fn fetches_meta_and_verifies_the_digest() {
     assert_eq!(meta.id, "26.3");
     assert_eq!(meta.required_java_major(), Some(25));
     assert_eq!(meta.libraries.len(), 114);
+    let cached = std::fs::read_to_string(meta_path(dir.path(), &meta.id)).expect("原版 JSON");
+    assert_eq!(cached, body, "必须原样保存，不能遗漏未建模的字段");
+    assert_eq!(read_meta(dir.path(), "26.3").unwrap().id, meta.id);
 }
 
 #[tokio::test]
@@ -188,6 +208,9 @@ async fn digest_mismatch_is_rejected() {
     .expect("应可解析");
 
     let entry = resolve_version(&manifest, "latest").expect("应能找到");
+    let cached = meta_path(dir.path(), &entry.id);
+    std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+    std::fs::write(&cached, "保留已有缓存").unwrap();
     let error = fetch_meta(&downloader(&dir), entry)
         .await
         .expect_err("摘要不符必须失败");
@@ -196,6 +219,41 @@ async fn digest_mismatch_is_rejected() {
         matches!(error, ManifestError::Checksum(_)),
         "实际：{error:?}"
     );
+    assert_eq!(std::fs::read_to_string(cached).unwrap(), "保留已有缓存");
+}
+
+#[tokio::test]
+async fn metadata_for_another_version_is_not_cached() {
+    let dir = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let body = fixture("26.3.json");
+    let mut manifest: VersionManifest =
+        serde_json::from_str(&manifest_json(&server.uri())).unwrap();
+    let entry = &mut manifest.versions[1];
+    entry.sha1 = Some(hex_sha1(body.as_bytes()));
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+
+    let error = fetch_meta(&downloader(&dir), entry).await.unwrap_err();
+    assert!(matches!(error, ManifestError::VersionMismatch { .. }));
+    assert!(!dir.path().join("versions").exists());
+}
+
+#[test]
+fn cache_rejects_invalid_version_names_and_misplaced_files() {
+    let dir = TempDir::new().unwrap();
+    let body = fixture("26.3.json");
+    let mut meta = serde_json::from_str::<qcl_core::version::VersionMeta>(&body).unwrap();
+    for id in [".", "..", "a/b", "a\\b", "a:b"] {
+        meta.id = id.to_owned();
+        assert!(qcl_install::write_meta(dir.path(), &meta).is_err());
+    }
+    let misplaced = meta_path(dir.path(), "1.20.1");
+    std::fs::create_dir_all(misplaced.parent().unwrap()).unwrap();
+    std::fs::write(misplaced, body).unwrap();
+    assert!(read_meta(dir.path(), "1.20.1").is_none());
 }
 
 #[tokio::test]
@@ -227,6 +285,7 @@ async fn meta_without_declared_digest_is_accepted() {
     let entry = resolve_version(&manifest, "latest").expect("应能找到");
     assert!(entry.sha1.is_none());
     assert!(fetch_meta(&downloader(&dir), entry).await.is_ok());
+    assert!(!meta_path(dir.path(), &entry.id).exists());
 }
 
 #[tokio::test]

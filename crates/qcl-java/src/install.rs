@@ -79,13 +79,16 @@ where
 
     // 1. 拉清单并校验。清单本身也有 SHA-1，校验成本极低，
     //    却能挡住代理注入与截断——它是后续所有文件的可信来源。
-    let raw = downloader.fetch_text(&release.manifest.url).await?;
-    if !verify_sha1(&release.manifest.sha1, raw.as_bytes()) {
-        return Err(InstallError::ManifestChecksum);
-    }
+    let manifest: RuntimeManifest = downloader
+        .fetch_text_checked(&release.manifest.url, |raw| {
+            if !verify_sha1(&release.manifest.sha1, raw.as_bytes()) {
+                return Err(InstallError::ManifestChecksum);
+            }
+            Ok(serde_json::from_str(raw)?)
+        })
+        .await?;
 
-    // 2. 解析并生成计划。
-    let manifest: RuntimeManifest = serde_json::from_str(&raw)?;
+    // 2. 生成计划。
     let plan = plan_runtime_files(&manifest, component, platform);
 
     let mut tasks = Vec::with_capacity(plan.len());

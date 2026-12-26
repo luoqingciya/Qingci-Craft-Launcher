@@ -45,6 +45,15 @@ pub enum LoaderError {
     /// 构件信息缺失且无法补齐。
     #[error("构件信息不完整：{0}")]
     IncompleteArtifact(String),
+
+    /// 上游返回了其他游戏版本的 profile。
+    #[error("该加载器版本对应的原版是 {actual}，与所选 {expected} 不一致")]
+    ParentMismatch {
+        /// 预期的游戏版本。
+        expected: String,
+        /// 返回的游戏版本。
+        actual: String,
+    },
 }
 
 /// 一个加载器版本。
@@ -130,9 +139,12 @@ pub async fn fetch_loader_list_from(
         "{}/v2/versions/loader/{game_version}",
         base.trim_end_matches('/')
     );
-    let raw = downloader.fetch_text(&url).await?;
-    let entries: Vec<LoaderEntry> = serde_json::from_str(&raw)?;
-    Ok(entries.into_iter().map(|entry| entry.loader).collect())
+    downloader
+        .fetch_text_checked(&url, |raw| {
+            let entries: Vec<LoaderEntry> = serde_json::from_str(raw)?;
+            Ok(entries.into_iter().map(|entry| entry.loader).collect())
+        })
+        .await
 }
 
 /// 拉取指定加载器版本的 profile。
@@ -155,8 +167,18 @@ pub async fn fetch_profile_from(
         "{}/v2/versions/loader/{game_version}/{loader_version}/profile/json",
         base.trim_end_matches('/')
     );
-    let raw = downloader.fetch_text(&url).await?;
-    Ok(serde_json::from_str(&raw)?)
+    downloader
+        .fetch_text_checked(&url, |raw| {
+            let profile = serde_json::from_str(raw)?;
+            if !inherits_from(&profile, game_version) {
+                return Err(LoaderError::ParentMismatch {
+                    expected: game_version.to_owned(),
+                    actual: profile.inherits_from,
+                });
+            }
+            Ok(profile)
+        })
+        .await
 }
 
 /// 把 Fabric 的扁平库条目转成官方结构，并补齐缺失的摘要与大小。
