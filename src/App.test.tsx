@@ -24,6 +24,7 @@ vi.mock("./api", async (load) => ({
   getSettings: vi.fn(),
   launchGame: vi.fn(),
   switchInstance: vi.fn(),
+  createInstance: vi.fn(),
   deleteInstance: vi.fn(),
   saveSettings: vi.fn(),
   listJava: vi.fn(async () => []),
@@ -155,4 +156,21 @@ it("切换实例后收起之前的崩溃摘要，日志按实例分隔", async (
   expect(api.listJava).toHaveBeenCalledTimes(2);
   expect(screen.getByRole("log")).toHaveTextContent("Incompatible mod set!");
   expect(screen.queryByRole("button", { name: "复制摘要" })).toBeNull();
+});
+
+it("启动页新建失败时可见原因，保留原名，成功切换后收起输入", async () => {
+  vi.mocked(api.getSettings).mockResolvedValueOnce(settings);
+  vi.mocked(api.listVersions).mockResolvedValue([]);
+  vi.mocked(api.createInstance).mockRejectedValueOnce("名称已存在")
+    .mockResolvedValueOnce({ ...settings, activeInstance: "冒险2" });
+  render(<App />);
+  await screen.findByRole("button", { name: /^启动游戏/ });
+  await userEvent.click(screen.getByLabelText("新建实例"));
+  await userEvent.type(screen.getByLabelText("新实例名"), "冒险{Enter}");
+  expect(await screen.findByRole("alert")).toHaveTextContent("名称已存在");
+  expect(screen.getByLabelText("新实例名")).toHaveValue("冒险");
+  await userEvent.type(screen.getByLabelText("新实例名"), "2{Enter}");
+  expect(await screen.findByText("冒险2")).toBeVisible();
+  expect(screen.queryByLabelText("新实例名")).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
 });

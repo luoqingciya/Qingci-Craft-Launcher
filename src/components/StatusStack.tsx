@@ -33,6 +33,10 @@ export function StatusStack({
     return null;
   }
 
+  const percent = progress && progress.total > 0 && Number.isFinite(progress.percent)
+    ? Math.min(100, Math.max(0, progress.percent))
+    : undefined;
+
   return (
     <div
       // 固定定位、不参与文档流：这是「不挤占页面组件」的实现方式。
@@ -40,23 +44,29 @@ export function StatusStack({
       aria-live="polite"
     >
       {progress && (
-        <div className="status-enter pointer-events-none rounded-xl border border-[var(--color-border-subtle)] bg-[var(--color-surface-raised)] p-2.5 shadow-[0_16px_40px_-16px_rgba(0,0,0,0.45)]">
+        <div className="status-enter pointer-events-auto rounded-xl border border-[var(--color-border-subtle)] bg-[var(--color-surface-raised)] p-2.5 shadow-[0_16px_40px_-16px_rgba(0,0,0,0.45)]">
           <div className="flex items-baseline justify-between gap-2">
             <span className="text-[12px] text-[var(--color-text-secondary)]">
-              {progress.phase === "loader" ? "正在安装" : "正在下载"}{phaseLabel(progress.phase)} {progress.completed}/{progress.total}
+              {progress.phase === "loader" ? "正在安装" : "正在下载"}{phaseLabel(progress.phase)}
+              {progress.total > 0 && ` ${progress.completed}/${progress.total}`}
             </span>
             <span className="font-mono text-[12px] tabular-nums text-[var(--color-text-primary)]">
-              {progress.percent}%
+              {percent === undefined ? "进行中…" : `${percent}%`}
             </span>
           </div>
-          <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-[var(--color-border-subtle)]">
+          <div
+            role="progressbar"
+            aria-label={phaseLabel(progress.phase)}
+            aria-valuenow={percent}
+            className="mt-2 h-1.5 overflow-hidden rounded-full bg-[var(--color-border-subtle)]"
+          >
             <div
               className="h-full rounded-full bg-[var(--color-accent)] transition-[width] duration-300 ease-out"
-              style={{ width: `${Math.min(100, Math.max(0, progress.percent))}%` }}
+              style={{ width: percent === undefined ? "100%" : `${percent}%`, opacity: percent === undefined ? 0.4 : 1 }}
             />
           </div>
           {progress.source && (
-            <p className="mt-2 text-[11px] text-[var(--color-text-muted)]">
+            <p className="mt-2 max-h-[16vh] overflow-y-auto [overflow-wrap:anywhere] text-[12px] text-[var(--color-text-muted)]">
               已使用{progress.source !== "bmclapi" && "原站"}
               {progress.source === "mixed" && "和"}
               {progress.source !== "official" && (
@@ -95,7 +105,7 @@ function StatusCard({
   const color = tone === "success" ? "var(--color-success)" : "var(--color-danger)";
   return (
     <div
-      className="status-enter pointer-events-none flex items-start gap-2.5 rounded-xl border border-[var(--color-border-subtle)] bg-[var(--color-surface-raised)] p-2.5 shadow-[0_16px_40px_-16px_rgba(0,0,0,0.45)]"
+      className="status-enter pointer-events-auto flex items-start gap-2.5 rounded-xl border border-[var(--color-border-subtle)] bg-[var(--color-surface-raised)] p-2.5 shadow-[0_16px_40px_-16px_rgba(0,0,0,0.45)]"
       role={tone === "danger" ? "alert" : "status"}
     >
       <span
@@ -103,7 +113,7 @@ function StatusCard({
         className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full"
         style={{ backgroundColor: color }}
       >
-        <svg viewBox="0 0 12 12" className="h-2.5 w-2.5" fill="none" stroke="#0b1220" strokeWidth="2">
+        <svg viewBox="0 0 12 12" className="h-2.5 w-2.5" fill="none" stroke="var(--color-surface-raised)" strokeWidth="2">
           {tone === "success" ? (
             <path d="M2.5 6.2 4.8 8.5 9.5 3.8" strokeLinecap="round" strokeLinejoin="round" />
           ) : (
@@ -111,14 +121,14 @@ function StatusCard({
           )}
         </svg>
       </span>
-      <p className="min-w-0 flex-1 break-words text-[12px] leading-relaxed text-[var(--color-text-primary)]">
+      <p className="max-h-[22vh] min-w-0 flex-1 select-text overflow-y-auto [overflow-wrap:anywhere] text-[13px] leading-relaxed text-[var(--color-text-primary)]">
         {children}
       </p>
       <button
         type="button"
         onClick={onDismiss}
         aria-label="关闭提示"
-        className="pointer-events-auto -mr-1 -mt-1 shrink-0 rounded p-1 text-[var(--color-text-muted)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]"
+        className="pointer-events-auto -mr-1 -mt-1 shrink-0 rounded p-1.5 text-[var(--color-text-muted)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]"
       >
         <svg viewBox="0 0 12 12" className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth="1.6">
           <path d="M3 3l6 6M9 3l-6 6" strokeLinecap="round" />

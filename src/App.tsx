@@ -404,7 +404,8 @@ export default function App() {
           reloadVersions();
         }
       } catch (cause: unknown) {
-        setSettingsError(String(cause));
+        // 启动页也能切换或创建实例，错误须在当前页面可见。
+        setError(String(cause));
       } finally {
         setSavingSettings(false);
       }

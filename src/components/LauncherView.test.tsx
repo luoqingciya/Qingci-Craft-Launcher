@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // 附加条款（第 7 条）：见 ADDITIONAL-TERMS.md
 
-import { act, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -95,6 +95,47 @@ function renderView(overrides: Partial<Parameters<typeof LauncherView>[0]> = {})
 }
 
 describe("LauncherView", () => {
+  it("方向键切页并移动焦点，Home 和 End 回到两端", async () => {
+    renderView();
+    const home = screen.getByRole("tab", { name: "启动" });
+    const about = screen.getByRole("tab", { name: "关于" });
+    home.focus();
+    await userEvent.keyboard("{ArrowLeft}");
+    expect(about).toHaveFocus();
+    expect(screen.getByRole("tabpanel", { name: "关于" })).toBeVisible();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(home).toHaveFocus();
+    await userEvent.keyboard("{End}");
+    expect(about).toHaveFocus();
+    await userEvent.keyboard("{Home}");
+    expect(home).toHaveFocus();
+    expect(about.tabIndex).toBe(-1);
+  });
+
+  it("恢复登录期间只允许检查文件，避免用离线身份启动", () => {
+    renderView({ restoring: true, selected: "26.3" });
+    expect(screen.getByRole("button", { name: /^启动游戏/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "安装 / 检查文件" })).toBeEnabled();
+  });
+
+  it("输入法确认不误提交实例，取消后可以继续输入", async () => {
+    const { onCreateInstance } = renderView();
+    await userEvent.click(screen.getByLabelText("新建实例"));
+    const input = screen.getByLabelText("新实例名");
+    await userEvent.type(input, "冒险");
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(onCreateInstance).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(screen.queryByLabelText("新实例名")).toBeNull();
+    await userEvent.click(screen.getByLabelText("新建实例"));
+    expect(screen.getByLabelText("新实例名")).toHaveValue("冒险");
+  });
+
+  it("启动页显示设置读取失败原因", () => {
+    renderView({ settings: null, settingsError: "权限不足" });
+    expect(screen.getByRole("alert")).toHaveTextContent("读取设置失败：权限不足");
+  });
+
   it("下载界面标注 BMCLAPI 来源（走镜像时）", () => {
     renderView({
       settings: { ...SETTINGS, downloadSource: "auto" },

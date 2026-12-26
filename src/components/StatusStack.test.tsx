@@ -42,6 +42,13 @@ describe("StatusStack", () => {
 
     expect(screen.getByText("正在下载资产 515/5147")).toBeInTheDocument();
     expect(screen.getByText("10%")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "10");
+  });
+
+  it("总量未知时不给出虚假的百分比", () => {
+    renderStack({ progress: { phase: "assets", completed: 0, total: 0, percent: 0 } });
+    expect(screen.getByRole("progressbar")).not.toHaveAttribute("aria-valuenow");
+    expect(screen.queryByText(/0%|0\/0/)).toBeNull();
   });
 
   it("走镜像时标注 BMCLAPI 来源", () => {

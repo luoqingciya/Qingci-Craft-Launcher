@@ -42,7 +42,8 @@ export function LaunchPanel({
   modCount,
   onOpenGameDir,
 }: {
-  /** 离线玩家名。已登录时界面显示的是账号名，这里只是回落值。 */  playerName: string;
+  /** 离线玩家名。已登录时界面显示的是账号名，这里只是回落值。 */
+  playerName: string;
   /** 已登录的账号，未登录为 `null`。 */
   account: Account | null;
   /** 是否仍在恢复上次的登录。 */
@@ -94,9 +95,8 @@ export function LaunchPanel({
     if (!name || selectionLocked) {
       return;
     }
+    // 成功切换后由父组件按实例名重建，失败时保留输入便于修改。
     onCreateInstance(name);
-    setNewInstanceName("");
-    setCreatingInstance(false);
   }
   // 恢复期间「还没有账号」和「还没查完」看起来一样，必须分开说：
   // 直接说「离线账户」再跳成「正版账户」，用户看到的就是账号时有时无。
@@ -121,14 +121,14 @@ export function LaunchPanel({
         卡片吃满剩余高度（`flex-1`），中段的空档留在卡**内部**——比留一块
         面板底色的空洞更像「留白」，而不是「没做完」。
       */}
-      <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl bg-[var(--color-surface-raised)] ring-1 ring-inset ring-[var(--color-border-subtle)]">
+      <section className="launch-details flex min-h-0 flex-1 flex-col overflow-y-auto [&>*]:shrink-0 rounded-2xl bg-[var(--color-surface-raised)] ring-1 ring-inset ring-[var(--color-border-subtle)]">
         {/* 账户 */}
-        <div className="flex items-center gap-3 p-4">
-          <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#22a7c4] to-[var(--color-accent)] text-[22px] font-semibold text-white shadow-[0_8px_20px_-8px_var(--color-accent-shadow)]">
+        <div className="flex items-center gap-3 bg-gradient-to-r from-[var(--color-accent-soft)] to-transparent p-4">
+          <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[var(--color-accent)] to-[var(--color-accent-strong)] text-[22px] font-semibold text-white shadow-[0_8px_20px_-8px_var(--color-accent-shadow)]">
             {initial}
           </span>
           <div className="min-w-0 flex-1">
-            <div className="truncate text-[15px] font-medium">{displayName}</div>
+            <div title={displayName} className="truncate text-[16px] font-semibold">{displayName}</div>
             <div className="mt-0.5 flex items-center gap-1.5 text-[12px] text-[var(--color-text-secondary)]">
               <span className={`h-1.5 w-1.5 rounded-full ${accountDot}`} />
               {accountLabel}
@@ -173,6 +173,7 @@ export function LaunchPanel({
                 disabled={selectionLocked}
                 onChange={(event) => setNewInstanceName(event.target.value)}
                 onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                   if (event.key === "Enter") {
                     submitInstance();
                   }
@@ -192,12 +193,20 @@ export function LaunchPanel({
               >
                 创建
               </button>
+              <button
+                type="button"
+                onClick={() => setCreatingInstance(false)}
+                className="rounded-lg px-2 py-1.5 text-[13px] text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)]"
+              >
+                取消
+              </button>
             </span>
           ) : (
             <span className="flex items-center gap-1.5">
               {instances.length > 1 ? (
                 <span className="relative">
                   <select
+                    title={activeInstance}
                     value={activeInstance}
                     onChange={(event) => onSwitchInstance(event.target.value)}
                     disabled={selectionLocked}
@@ -213,7 +222,7 @@ export function LaunchPanel({
                   <Chevron className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[var(--color-text-muted)]" />
                 </span>
               ) : (
-                <span className="max-w-[150px] truncate text-[13px] text-[var(--color-text-primary)]">
+                <span title={activeInstance} className="max-w-[150px] truncate text-[13px] text-[var(--color-text-primary)]">
                   {activeInstance}
                 </span>
               )}
@@ -223,9 +232,9 @@ export function LaunchPanel({
                 disabled={selectionLocked}
                 aria-label="新建实例"
                 title="新建实例"
-                className="rounded-lg px-1.5 py-1 text-[15px] leading-none text-[var(--color-text-muted)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-accent-text)] disabled:opacity-60"
+                className="rounded-lg bg-[var(--color-accent-soft)] px-2.5 py-1.5 text-[13px] font-medium text-[var(--color-accent-text)] transition-colors hover:ring-1 disabled:opacity-60"
               >
-                ＋
+                ＋ 新建
               </button>
             </span>
           )}
@@ -245,11 +254,11 @@ export function LaunchPanel({
         >
           <div className="min-w-0 flex-1">
             <div className="text-[12px] text-[var(--color-text-muted)]">版本</div>
-            <div className="mt-0.5 truncate font-mono text-[16px] text-[var(--color-text-primary)]">
+            <div title={selected ?? undefined} className="mt-0.5 truncate font-mono text-[16px] text-[var(--color-text-primary)]">
               {selected ?? "未选择"}
             </div>
             {selectedVersion && (
-              <div className="mt-0.5 text-[11px] text-[var(--color-text-muted)]">
+              <div className="mt-0.5 text-[12px] text-[var(--color-text-muted)]">
                 {selectedVersion.type === "release" ? "正式版" : "快照"} ·{" "}
                 {selectedVersion.releaseTime.slice(0, 10)}
               </div>
@@ -279,7 +288,7 @@ export function LaunchPanel({
         >
           <div className="min-w-0 flex-1">
             <div className="text-[12px] text-[var(--color-text-muted)]">加载器</div>
-            <div className="mt-0.5 truncate text-[14px] text-[var(--color-text-primary)]">
+            <div title={loaderLabel} className="mt-0.5 truncate text-[14px] text-[var(--color-text-primary)]">
               {selected ? loaderLabel : "先选择版本"}
             </div>
           </div>
@@ -290,30 +299,37 @@ export function LaunchPanel({
           )}
         </button>
 
+        {versionLocked && (
+          <p className="px-4 pb-3 text-[12px] text-[var(--color-text-secondary)]">
+            {loaderLocked ? "更换版本或加载器" : "更换游戏版本"}请新建实例
+          </p>
+        )}
+
         {/* 把信息行推到底部：中段的空档留在卡内，读起来是留白而不是空洞。 */}
         <div className="mt-auto" />
         <div className="h-px bg-[var(--color-border-subtle)]" />
 
         {/* 静默信息区：目录能点开，模组数一眼可见。字号比上面小一档，
             不让它跟「版本/加载器」这些主信息抢注意力。 */}
-        <div className="flex flex-col gap-1.5 p-3">
+        <div className="flex flex-col gap-1 px-4 py-3">
           <button
             type="button"
             onClick={onOpenGameDir}
             title={gameDir}
-            className="group flex items-baseline gap-2 text-left"
+            disabled={!gameDir}
+            className="group flex min-h-6 items-center gap-2 text-left"
           >
-            <span className="shrink-0 text-[11px] text-[var(--color-text-muted)]">游戏目录</span>
-            <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--color-text-secondary)] transition-colors group-hover:text-[var(--color-accent-text)] group-hover:underline">
+            <span className="shrink-0 text-[12px] text-[var(--color-text-muted)]">游戏目录</span>
+            <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-[var(--color-text-secondary)] transition-colors group-hover:text-[var(--color-accent-text)] group-hover:underline">
               {gameDir}
             </span>
-            <span className="shrink-0 text-[11px] text-[var(--color-text-muted)] transition-colors group-hover:text-[var(--color-accent-text)]">
+            <span className="shrink-0 text-[12px] text-[var(--color-text-muted)] transition-colors group-hover:text-[var(--color-accent-text)]">
               打开
             </span>
           </button>
           <div className="flex items-baseline gap-2">
-            <span className="shrink-0 text-[11px] text-[var(--color-text-muted)]">已装模组</span>
-            <span className="text-[11px] text-[var(--color-text-secondary)]">
+            <span className="shrink-0 text-[12px] text-[var(--color-text-muted)]">已装模组</span>
+            <span className="text-[12px] text-[var(--color-text-secondary)]">
               {modCount === null ? "读取中…" : `${modCount} 个`}
             </span>
           </div>
@@ -325,17 +341,22 @@ export function LaunchPanel({
         <button
           type="button"
           onClick={selected ? onLaunch : onPickVersion}
-          disabled={selectionLocked}
+          disabled={selectionLocked || (!!selected && restoring)}
           title={
-            running ? "游戏正在运行" : selectionLocked ? "正在处理，请稍候" : selected ? undefined : "先选择一个版本"
+            running ? "游戏正在运行" : selected && restoring ? "正在恢复登录" : selectionLocked ? "正在处理，请稍候" : selected ? undefined : "先选择一个版本"
           }
           className="flex h-16 flex-col items-center justify-center gap-0.5 rounded-xl bg-[var(--color-accent)] text-white shadow-[0_10px_24px_-10px_var(--color-accent-shadow)] transition-all hover:bg-[var(--color-accent-strong)] hover:shadow-[0_14px_28px_-12px_var(--color-accent-shadow)] active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface)] disabled:bg-[var(--color-surface-raised)] disabled:text-[var(--color-text-muted)] disabled:shadow-none disabled:ring-1 disabled:ring-inset disabled:ring-[var(--color-border-subtle)]"
         >
-          <span className="text-[16px] font-semibold">
+          <span className="flex items-center gap-2 text-[16px] font-semibold">
+            {selected && !running && (
+              <svg aria-hidden viewBox="0 0 16 16" className="size-4" fill="currentColor">
+                <path d="M3 2.7a1 1 0 0 1 1.5-.87l9 5.3a1 1 0 0 1 0 1.74l-9 5.3A1 1 0 0 1 3 13.3Z" />
+              </svg>
+            )}
             {selected ? (running ? "游戏运行中" : "启动游戏") : "选择版本"}
           </span>
-          <span className="text-[11px] opacity-80">
-            {selected
+          <span className="max-w-full truncate px-3 text-[12px]">
+            {selected && restoring ? "正在恢复登录…" : selected
               ? loaderLabel === "无（原版）"
                 ? selected
                 : `${selected} · ${loaderLabel}`
@@ -356,7 +377,7 @@ export function LaunchPanel({
             type="button"
             onClick={onStop}
             disabled={!running}
-            className="h-10 rounded-xl px-4 text-[13px] text-[var(--color-danger)] ring-1 ring-inset ring-[var(--color-danger)]/40 transition-colors hover:bg-[var(--color-danger)]/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-danger)] disabled:opacity-30"
+            className="h-10 rounded-xl px-4 text-[13px] text-[var(--color-danger)] ring-1 ring-inset ring-[var(--color-danger)]/40 transition-colors hover:bg-[var(--color-danger)]/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-danger)] disabled:text-[var(--color-text-muted)] disabled:ring-[var(--color-border-subtle)]"
           >
             停止
           </button>
@@ -367,7 +388,7 @@ export function LaunchPanel({
 }
 
 /** 版本 / 加载器锁定后的说明：告诉用户为什么点不动，以及该怎么做。 */
-const LOCK_HINT = "实例的版本与加载器选定后不再更改；要换一套请新建实例";
+const LOCK_HINT = "版本与加载器选定后已固定，如需更换请新建实例";
 
 /**
  * 锁图标：表示这一行已固定。
