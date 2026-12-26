@@ -14,6 +14,7 @@
 import { StrictMode, useState } from "react";
 import { createRoot } from "react-dom/client";
 
+import { version } from "../package.json";
 import type { GameStatus, LoaderOption, SettingsView, VersionSummary } from "./api";
 import { LauncherView } from "./components/LauncherView";
 import type { LogEntry } from "./lib/logs";
@@ -223,7 +224,7 @@ function Preview() {
       runtime={{
         installed: true,
         msaLogin: false,
-        appVersion: "0.1.5",
+        appVersion: version,
         tauriVersion: "2.12.5",
         os: "windows",
         arch: "x86_64",

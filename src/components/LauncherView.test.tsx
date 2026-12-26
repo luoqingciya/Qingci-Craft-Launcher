@@ -90,8 +90,8 @@ function renderView(overrides: Partial<Parameters<typeof LauncherView>[0]> = {})
     onDismissError: vi.fn(),
     ...overrides,
   };
-  render(<LauncherView {...props} />);
-  return props;
+  const view = render(<LauncherView {...props} />);
+  return { ...props, rerenderView: (next: typeof overrides) => view.rerender(<LauncherView {...props} {...next} />) };
 }
 
 describe("LauncherView", () => {
@@ -433,7 +433,46 @@ describe("实例切换器", () => {
     await userEvent.click(screen.getByRole("tab", { name: "设置" }));
     expect(screen.getByRole("button", { name: "新建" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "更改…" })).toBeDisabled();
-    expect(screen.getByLabelText("下载源")).toBeEnabled();
+    if (field === "savingSettings") expect(screen.getByLabelText("下载源")).toBeDisabled();
+    else expect(screen.getByLabelText("下载源")).toBeEnabled();
+  });
+
+  it("切页保留设置草稿，撤销前避免跨实例误用", async () => {
+    renderView({ settings: { ...SETTINGS, instances: TWO } });
+    await userEvent.click(screen.getByRole("tab", { name: "设置" }));
+    await userEvent.type(screen.getByLabelText("离线玩家名"), "二");
+    await userEvent.click(screen.getByRole("tab", { name: "启动" }));
+    expect(screen.getByRole("button", { name: "新建实例" })).toBeDisabled();
+    expect(screen.getByRole("combobox", { name: "切换实例" })).toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: /返回设置/ }));
+    expect(screen.getByLabelText("离线玩家名")).toHaveValue("清辞二");
+    await userEvent.click(screen.getByRole("button", { name: "撤销" }));
+    await userEvent.click(screen.getByRole("tab", { name: "启动" }));
+    expect(screen.getByRole("button", { name: "新建实例" })).toBeEnabled();
+    expect(screen.getByRole("combobox", { name: "切换实例" })).toBeEnabled();
+  });
+
+  it("更新会重启启动器，游戏运行时暂不允许安装", async () => {
+    renderView({ status: { running: true, version: "26.3" },
+      update: { kind: "available", info: { version: "1.0", notes: null } } });
+    await userEvent.click(screen.getByRole("tab", { name: /关于/ }));
+    expect(screen.getByRole("button", { name: "下载并安装" })).toBeDisabled();
+    expect(screen.getByText(/请等待游戏退出/)).toBeVisible();
+  });
+
+  it("安装更新期间留在关于页，完成后解锁导航", async () => {
+    const info = { version: "1.0", notes: null };
+    const props = renderView({ update: { kind: "available", info } });
+    const view = screen.getByRole("tab", { name: /关于/ });
+    await userEvent.click(view);
+    expect(screen.getByRole("button", { name: "下载并安装" })).toBeEnabled();
+    await userEvent.click(screen.getByRole("button", { name: "下载并安装" }));
+    expect(props.onInstallUpdate).toHaveBeenCalledOnce();
+    props.rerenderView({ update: { kind: "installing", info, percent: 40 } });
+    expect(screen.getByRole("tab", { name: "模组" })).toBeDisabled();
+    expect(screen.getByRole("tab", { name: "设置" })).toBeDisabled();
+    props.rerenderView({ update: { kind: "installed" } });
+    expect(screen.getByRole("tab", { name: "设置" })).toBeEnabled();
   });
 
   it("没有选版本时，保存中也不能打开版本选择器", () => {

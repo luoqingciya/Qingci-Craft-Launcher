@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // 附加条款（第 7 条）：见 ADDITIONAL-TERMS.md
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { version } from "../../package.json";
 import type { RuntimeInfo } from "../api";
@@ -33,6 +33,7 @@ export function AboutPanel({
   runtime,
   onCheck,
   onInstall,
+  installBlocked,
 }: {
   update: UpdateState;
   /** 运行环境信息；查不到时为 null（关于页仍要能打开）。 */
@@ -41,16 +42,27 @@ export function AboutPanel({
   portable: boolean;
   onCheck: () => void;
   onInstall: () => void;
+  installBlocked?: string;
 }) {
   // 「已复制」只在本地存在两秒：它不是业务状态，没必要往上抬。
-  const [copied, setCopied] = useState(false);
+  const [copyLabel, setCopyLabel] = useState("复制");
+  const timer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+
+  async function copy() {
+    if (!runtime) return;
+    const ok = await copyText(environmentText(runtime));
+    window.clearTimeout(timer.current);
+    setCopyLabel(ok ? "已复制" : "复制失败");
+    timer.current = window.setTimeout(() => setCopyLabel("复制"), 2000);
+  }
 
   return (
-    <div className="mx-auto flex w-full max-w-[620px] flex-col gap-4 px-6 py-8">
+    <div className="mx-auto flex w-full max-w-[680px] flex-col gap-4 px-6 py-6">
       <div className="flex items-center gap-4">
         <img src={iconUrl} alt="" className="h-14 w-14 rounded-xl" />
         <div>
-          <div className="text-[16px] font-semibold">清辞</div>
+          <h2 className="text-[20px] font-semibold">清辞</h2>
           <div className="text-[13px] text-[var(--color-text-secondary)]">
             Qingci Craft Launcher · v{version}
           </div>
@@ -63,14 +75,14 @@ export function AboutPanel({
       </p>
 
       <Section title="更新">
-        <UpdateRow update={update} portable={portable} onCheck={onCheck} onInstall={onInstall} />
+        <UpdateRow update={update} portable={portable} onCheck={onCheck} onInstall={onInstall} installBlocked={installBlocked} />
       </Section>
 
       <Section title="链接">
         <LinkRow href="https://github.com/luoqingciya/Qingci-Craft-Launcher">
           源代码与问题反馈
         </LinkRow>
-        <LinkRow href="https://github.com/luoqingciya/Qingci-Craft-Launcher/releases">
+        <LinkRow href={DOWNLOAD_URL}>
           下载最新版本
         </LinkRow>
       </Section>
@@ -78,19 +90,20 @@ export function AboutPanel({
       <Section title="运行环境">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
-            <div className="break-all font-mono text-[12px] leading-relaxed text-[var(--color-text-secondary)]">
+            <div className="select-text break-all font-mono text-[12px] leading-relaxed text-[var(--color-text-secondary)]">
               {environment(runtime).join(" · ")}
             </div>
-            <p className="mt-1 text-[11px] text-[var(--color-text-muted)]">
-              反馈问题时附上这一行，能省掉一轮「你是什么系统」的来回。
-            </p>
+            {runtime && <p className="mt-1 text-[12px] text-[var(--color-text-muted)]">
+              反馈问题时可附上这些信息，方便复现。
+            </p>}
           </div>
           <button
             type="button"
-            onClick={() => void copyEnvironment(runtime, setCopied)}
-            className="shrink-0 rounded-md px-2 py-1 text-[12px] text-[var(--color-text-secondary)] ring-1 ring-inset ring-[var(--color-border-subtle)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]"
+            disabled={!runtime}
+            onClick={() => void copy()}
+            className="shrink-0 rounded-md disabled:opacity-50 px-2 py-1 text-[12px] text-[var(--color-text-secondary)] ring-1 ring-inset ring-[var(--color-border-subtle)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]"
           >
-            {copied ? "已复制" : "复制"}
+            <span aria-live="polite">{copyLabel}</span>
           </button>
         </div>
       </Section>
@@ -107,7 +120,7 @@ export function AboutPanel({
         <p className="text-[13px] leading-relaxed text-[var(--color-text-secondary)]">
           本项目为非官方启动器，与 Mojang Studios、Microsoft 无任何隶属关系。
           "Minecraft" 是 Mojang Studios 的商标。本项目不分发任何游戏本体、库文件或资源文件，
-          全部内容在运行时从官方公开端点获取。
+          所需文件在运行时根据下载源设置获取。
         </p>
       </Section>
     </div>
@@ -139,21 +152,13 @@ function webviewLabel(): string {
 }
 
 /** 复制成适合贴进 issue 的多行文本。 */
-async function copyEnvironment(runtime: RuntimeInfo | null, done: (value: boolean) => void): Promise<void> {
-  if (!runtime) {
-    return;
-  }
-  const text = [
+function environmentText(runtime: RuntimeInfo): string {
+  return [
     `清辞 v${runtime.appVersion}`,
     `系统：${runtime.os}/${runtime.arch}`,
     `Tauri：${runtime.tauriVersion}`,
     webviewLabel(),
   ].join("\n");
-
-  if (await copyText(text)) {
-    done(true);
-    window.setTimeout(() => done(false), 2000);
-  }
 }
 
 /**
@@ -167,23 +172,29 @@ function UpdateRow({
   portable,
   onCheck,
   onInstall,
+  installBlocked,
 }: {
   update: UpdateState;
   portable: boolean;
   onCheck: () => void;
   onInstall: () => void;
+  installBlocked?: string;
 }) {
   return (
     <div className="flex flex-col gap-2">
       <div className="flex items-center justify-between gap-3">
-        <span className="text-[13px] text-[var(--color-text-secondary)]">
+        <span role="status" className="min-w-0 text-[13px] text-[var(--color-text-secondary)] [overflow-wrap:anywhere]">
           {headline(update, portable)}
         </span>
-        {action(update, portable, onCheck, onInstall)}
+        {action(update, portable, onCheck, onInstall, installBlocked)}
       </div>
 
+      {update.kind === "available" && !portable && installBlocked && (
+        <p className="text-[13px] text-[var(--color-warning)]">{installBlocked}</p>
+      )}
+
       {update.kind === "available" && update.info.notes && (
-        <p className="whitespace-pre-wrap text-[12px] leading-relaxed text-[var(--color-text-muted)]">
+        <p className="max-h-44 select-text overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere] text-[13px] leading-relaxed text-[var(--color-text-muted)]">
           {update.info.notes}
         </p>
       )}
@@ -192,7 +203,7 @@ function UpdateRow({
         <div
           className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--color-surface-hover)]"
           role="progressbar"
-          aria-valuenow={Math.round(update.percent)}
+          aria-valuenow={update.percent > 0 ? Math.round(update.percent) : undefined}
           aria-valuemin={0}
           aria-valuemax={100}
           aria-label="更新下载进度"
@@ -213,12 +224,12 @@ function UpdateRow({
 
       {update.kind === "unsupported" && (
         <p className="text-[12px] text-[var(--color-text-muted)]">
-          当前平台（Linux / macOS）的安装包不放在更新服务器上，请到下载页获取新版本。
+          请从下载页选择适合当前系统的安装包。
         </p>
       )}
 
       {update.kind === "error" && (
-        <p className="break-all text-[12px] text-[var(--color-danger)]">{update.message}</p>
+        <p role="alert" className="max-h-32 select-text overflow-y-auto break-all text-[13px] text-[var(--color-danger)]">{update.message}</p>
       )}
     </div>
   );
@@ -227,10 +238,11 @@ function UpdateRow({
 function headline(update: UpdateState, portable: boolean): string {
   switch (update.kind) {
     case "unsupported":
-      // Linux / macOS：清单里没有对应平台的条目，所以压根没有可自动下载的更新。
       return "当前平台不支持自动更新";
     case "checking":
       return "正在检查更新…";
+    case "installed":
+      return "更新已安装，重新启动应用后生效";
     case "latest":
       return "已是最新版本";
     case "available":
@@ -238,12 +250,11 @@ function headline(update: UpdateState, portable: boolean): string {
         ? `发现新版本 v${update.info.version}（便携版需手动替换）`
         : `发现新版本 v${update.info.version}`;
     case "installing":
-      // 装完之后进程会被安装程序接管，先说清楚，免得用户以为程序自己关了。
       return update.percent >= 100
-        ? "正在安装，完成后应用会自动重启"
-        : `正在下载更新 ${Math.round(update.percent)}%`;
+        ? "正在安装更新，请勿关闭启动器"
+        : update.percent > 0 ? `正在下载更新 ${Math.round(update.percent)}%` : "正在下载更新…";
     case "error":
-      return "检查更新失败";
+      return "更新失败";
     default:
       return "启动时会自动检查一次";
   }
@@ -254,8 +265,9 @@ function action(
   portable: boolean,
   onCheck: () => void,
   onInstall: () => void,
+  installBlocked?: string,
 ) {
-  if (update.kind === "installing") {
+  if (update.kind === "installing" || update.kind === "installed") {
     return null;
   }
   if (update.kind === "unsupported") {
@@ -266,7 +278,7 @@ function action(
     return portable ? (
       <LinkRow href={DOWNLOAD_URL}>去下载</LinkRow>
     ) : (
-      <button type="button" onClick={onInstall} className={BUTTON}>
+      <button type="button" disabled={!!installBlocked} onClick={onInstall} className={BUTTON}>
         下载并安装
       </button>
     );
@@ -289,7 +301,7 @@ const BUTTON =
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <section className="rounded-xl bg-[var(--color-surface-raised)] p-4 ring-1 ring-inset ring-[var(--color-border-subtle)]">
-      <h3 className="mb-2 text-[12px] font-medium uppercase tracking-wider text-[var(--color-text-muted)]">
+      <h3 className="mb-2 text-[15px] font-semibold text-[var(--color-text-primary)]">
         {title}
       </h3>
       <div className="flex flex-col gap-1.5">{children}</div>

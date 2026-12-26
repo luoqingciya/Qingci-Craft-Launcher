@@ -17,6 +17,7 @@ export type UpdateState =
   | { kind: "idle" }
   | { kind: "checking" }
   | { kind: "latest" }
+  | { kind: "installed" }
   | { kind: "available"; info: UpdateInfo }
   | { kind: "installing"; info: UpdateInfo; percent: number }
   | { kind: "error"; message: string };
@@ -78,17 +79,24 @@ export function useUpdate(): UpdateController {
 
   const install = useCallback(() => {
     const update = pending.current;
-    if (!update) {
+    if (busy.current || !update) {
       return;
     }
+    busy.current = true;
     setState({ kind: "installing", info: update.info, percent: 0 });
     void update
       .install((percent) => {
         setState({ kind: "installing", info: update.info, percent });
       })
+      .then(() => {
+        // Windows 安装程序通常已接管进程。仍在运行的平台等待下次启动。
+        pending.current = null;
+        setState({ kind: "installed" });
+      })
       .catch((cause: unknown) => {
         setState({ kind: "error", message: String(cause) });
-      });
+      })
+      .finally(() => { busy.current = false; });
   }, []);
 
   useEffect(() => {

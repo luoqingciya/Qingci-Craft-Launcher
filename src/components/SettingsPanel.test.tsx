@@ -43,21 +43,23 @@ const JAVA: JavaOption[] = [
   { path: "C:\\jre-21\\bin\\java.exe", version: "21.0.12", major: 21, source: "系统安装目录" },
 ];
 
+function panelProps(overrides: Partial<SettingsView> = {}) {
+  return {
+    settings: settings(overrides),
+    javaOptions: JAVA,
+    saving: false,
+    error: null,
+    onSave: vi.fn(),
+    onRefreshJava: vi.fn(),
+    onSwitchInstance: vi.fn(),
+    onCreateInstance: vi.fn(),
+    onRenameInstance: vi.fn(),
+    onDeleteInstance: vi.fn(),
+  };
+}
+
 function renderPanel(overrides: Partial<SettingsView> = {}, onSave = vi.fn()) {
-  render(
-    <SettingsPanel
-      settings={settings(overrides)}
-      javaOptions={JAVA}
-      saving={false}
-      error={null}
-      onSave={onSave}
-      onRefreshJava={vi.fn()}
-      onSwitchInstance={vi.fn()}
-      onCreateInstance={vi.fn()}
-      onRenameInstance={vi.fn()}
-      onDeleteInstance={vi.fn()}
-    />,
-  );
+  render(<SettingsPanel {...panelProps(overrides)} onSave={onSave} />);
   return onSave;
 }
 
@@ -109,6 +111,51 @@ describe("SettingsPanel", () => {
     await userEvent.click(screen.getByRole("button", { name: "撤销" }));
 
     expect(screen.getByDisplayValue("Player")).toBeInTheDocument();
+  });
+
+  it("同实例刷新时保留已编辑字段，更新其他字段，保存后采用规范化值", async () => {
+    const props = { ...panelProps(), embedded: true, onDirtyChange: vi.fn() };
+    const { rerender } = render(<SettingsPanel {...props} />);
+    const player = screen.getByLabelText("离线玩家名");
+    expect(props.onDirtyChange).toHaveBeenLastCalledWith(false);
+    await userEvent.clear(player);
+    await userEvent.type(player, "  Alex  ");
+    expect(props.onDirtyChange).toHaveBeenLastCalledWith(true);
+    expect(screen.getByLabelText("新实例名")).toBeDisabled();
+
+    const updated = settings({ memoryMb: 4096, selectedVersion: "1.21.1" });
+    rerender(<SettingsPanel {...props} settings={updated} />);
+    expect(player).toHaveValue("  Alex  ");
+    expect(screen.getByRole("slider")).toHaveValue("4096");
+    await userEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(props.onSave).toHaveBeenCalledWith(expect.objectContaining({ playerName: "Alex", memoryMb: 4096 }));
+
+    rerender(<SettingsPanel {...props} settings={updated} saving />);
+    expect(player).toBeDisabled();
+    rerender(<SettingsPanel {...props} settings={{ ...updated, playerName: "Alex" }} />);
+    expect(player).toHaveValue("Alex");
+    expect(props.onDirtyChange).toHaveBeenLastCalledWith(false);
+    expect(screen.getByLabelText("新实例名")).toBeEnabled();
+  });
+
+  it("保存失败后保留草稿，撤销后清除本地校验提示并恢复实例操作", async () => {
+    const props = { ...panelProps(), embedded: true, onDirtyChange: vi.fn() };
+    const { rerender } = render(<SettingsPanel {...props} />);
+    const player = screen.getByLabelText("离线玩家名");
+    await userEvent.type(player, "X");
+    await userEvent.click(screen.getByRole("button", { name: "保存" }));
+    rerender(<SettingsPanel {...props} error="磁盘只读" />);
+    expect(screen.getByRole("alert")).toHaveTextContent("磁盘只读");
+    rerender(<SettingsPanel {...props} settings={settings({ memoryMb: 4096 })} />);
+    expect(player).toHaveValue("PlayerX");
+    await userEvent.clear(player);
+    await userEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("玩家名不能为空");
+    expect(player).toBeInvalid();
+    await userEvent.click(screen.getByRole("button", { name: "撤销" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(props.onDirtyChange).toHaveBeenLastCalledWith(false);
+    expect(screen.getByLabelText("新实例名")).toBeEnabled();
   });
 
   it("滑块调整内存后保存新值", async () => {
@@ -201,6 +248,34 @@ describe("SettingsPanel", () => {
     expect(screen.getByLabelText("Java 运行时")).toHaveValue(javaPath);
     await userEvent.click(screen.getByRole("button", { name: "保存" }));
     expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ javaPath }));
+  });
+
+  it.each([
+    ["更改…", "游戏目录", true],
+    ["浏览 Java 可执行文件", "Java 运行时", false],
+  ] as const)("%s 失败和取消都提示且不改动原值", async (button, field, directory) => {
+    vi.mocked(open).mockRejectedValueOnce("权限不足").mockResolvedValueOnce(null);
+    renderPanel();
+    const control = screen.getByRole("button", { name: button });
+    await userEvent.click(control);
+    expect(open).toHaveBeenCalledWith(expect.objectContaining({ directory, multiple: false }));
+    expect(screen.getByRole("alert")).toHaveTextContent("权限不足");
+    await userEvent.click(control);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText(`已取消选择，${field}未变更。`)).toHaveAttribute("role", "status");
+    expect(screen.getByRole("button", { name: "保存" })).toBeDisabled();
+  });
+
+  it("目录草稿在实例使用期间暂停保存，解锁后可继续", async () => {
+    const props = panelProps();
+    const { rerender } = render(<SettingsPanel {...props} />);
+    fireEvent.change(screen.getByLabelText("游戏目录"), { target: { value: "D:/game" } });
+    rerender(<SettingsPanel {...props} instanceLocked />);
+    expect(screen.getByRole("button", { name: "保存" })).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent("结束后再保存目录更改");
+    rerender(<SettingsPanel {...props} />);
+    await userEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(props.onSave).toHaveBeenCalledWith(expect.objectContaining({ gameDir: "D:/game" }));
   });
 
   it("显示回退原因与外部错误", () => {
@@ -338,6 +413,23 @@ describe("实例管理", () => {
     expect(screen.getByText("当前")).toBeInTheDocument();
   });
 
+  it("切到同目录的不同实例时，清空旧实例的编辑内容和校验提示", async () => {
+    const props = { ...panelProps({ instances: TWO }), onDirtyChange: vi.fn() };
+    const { rerender } = render(<SettingsPanel {...props} />);
+    await userEvent.clear(screen.getByLabelText("离线玩家名"));
+    await userEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+    const next = settings({
+      activeInstance: "整合包",
+      instances: TWO.map((item) => ({ ...item, active: !item.active, gameDir: TWO[0].gameDir })),
+      playerName: "Steve",
+    });
+    rerender(<SettingsPanel {...props} settings={next} />);
+    expect(screen.getByLabelText("离线玩家名")).toHaveValue("Steve");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(props.onDirtyChange).toHaveBeenLastCalledWith(false);
+  });
+
   it("点击另一个实例就切换过去", async () => {
     const onSwitch = vi.fn();
     render(
@@ -381,6 +473,32 @@ describe("实例管理", () => {
     await userEvent.click(screen.getByRole("button", { name: "新建" }));
 
     expect(onCreate).toHaveBeenCalledWith("生存");
+  });
+
+  it("新建和重命名通过回车提交，输入法选词时忽略回车，Esc 取消", async () => {
+    const props = panelProps({ instances: TWO });
+    render(<SettingsPanel {...props} />);
+    const create = screen.getByLabelText("新实例名");
+    await userEvent.type(create, " 生存 ");
+    fireEvent.keyDown(create, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(create, { key: "Enter", keyCode: 229 });
+    expect(props.onCreateInstance).not.toHaveBeenCalled();
+    await userEvent.keyboard("{Enter}");
+    expect(props.onCreateInstance).toHaveBeenCalledWith("生存");
+    await userEvent.keyboard("{Escape}");
+    expect(create).toHaveValue("");
+
+    await userEvent.click(screen.getAllByRole("button", { name: "重命名" })[1]);
+    const rename = screen.getByLabelText("重命名后的实例名");
+    expect(rename).toHaveFocus();
+    await userEvent.clear(rename);
+    await userEvent.type(rename, " 休闲 ");
+    fireEvent.keyDown(rename, { key: "Enter", isComposing: true });
+    expect(props.onRenameInstance).not.toHaveBeenCalled();
+    await userEvent.keyboard("{Enter}");
+    expect(props.onRenameInstance).toHaveBeenCalledWith("整合包", "休闲");
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByLabelText("重命名后的实例名")).toBeNull();
   });
 
   it("只剩一个实例时不能移除", () => {
