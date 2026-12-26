@@ -139,12 +139,9 @@ pub async fn launch_game(
     version: String,
     loader: Option<String>,
 ) -> Result<(), String> {
+    let _directory = state.use_directory()?;
     let (downloader, game_dir) = state.context()?;
     let settings = state.settings_snapshot()?;
-
-    if state.game.lock().map_err(|_| "状态锁已中毒")?.is_some() {
-        return Err("游戏已在运行".to_owned());
-    }
 
     // 目标版本由「版本 + 加载器」确定性推导，不依赖界面上的临时状态：
     // 选了 Fabric 却启动原版，模组就白装了，而界面上完全看不出来。

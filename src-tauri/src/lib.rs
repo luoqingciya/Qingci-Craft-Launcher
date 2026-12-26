@@ -13,6 +13,7 @@
 mod auth;
 mod game;
 mod install;
+mod instance_dirs;
 mod mods;
 mod settings;
 mod token_store;
@@ -48,6 +49,10 @@ pub struct AppState {
     /// 默认目录不可写时的回退位置（`<app_data>/game`）。
     fallback_dir: PathBuf,
     inner: RwLock<Inner>,
+    // 设置的「读副本 → 修改 → 保存」必须串行，否则异步保存会覆盖实例操作。
+    settings_edit: Mutex<()>,
+    // 启动准备、安装与模组写入期间，禁止切换或删除其使用的目录。
+    directory_use: tokio::sync::RwLock<()>,
     /// 正在运行的游戏。用 `Arc<Mutex<_>>` 而不是普通 `Mutex`，
     /// 是为了让等待进程的后台任务能直接持有它（任务里拿不到 `State`）。
     game: Arc<Mutex<Option<Arc<GameSession>>>>,
@@ -56,6 +61,24 @@ pub struct AppState {
 }
 
 impl AppState {
+    fn dirs(&self) -> instance_dirs::InstanceDirs<'_> {
+        instance_dirs::InstanceDirs {
+            install: &self.install_dir,
+            fallback: &self.fallback_dir,
+        }
+    }
+
+    fn edit_settings(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+        self.settings_edit
+            .lock()
+            .map_err(|_| "设置锁已中毒".to_owned())
+    }
+
+    // 准备启动、安装、模组增删改和切换目录互斥。游戏运行期间也保护其文件。
+    fn use_directory(&self) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>, String> {
+        instance_dirs::lock_change(&self.directory_use, &self.game)
+    }
+
     /// 取当前的下载器与游戏目录。
     ///
     /// 两者必须成对读取：目录变了下载器会重建，分开取可能拿到不一致的组合。
@@ -123,6 +146,8 @@ struct InstanceView {
     game_dir: String,
     /// 是否使用默认目录（跟随安装位置）。
     is_default_dir: bool,
+    /// 当前目录由启动器管理，且未被其他实例占用。
+    can_delete_files: bool,
     /// 是否为当前实例。
     active: bool,
     /// 该实例上次选择的版本。
@@ -200,11 +225,14 @@ fn resolve_game_dir(
     match settings::ensure_writable(&preferred) {
         Ok(resolved) => (resolved, None),
         Err(error) => {
-            let reason = format!(
+            let mut reason = format!(
                 "{} 不可写（{error}），已回退到 {}",
                 preferred.display(),
                 fallback_dir.display()
             );
+            if saved.instances.len() > 1 {
+                reason.push_str("。多个实例可能共用此回退目录，请为各实例设置独立的可写目录。");
+            }
             (fallback_dir.to_path_buf(), Some(reason))
         }
     }
@@ -247,6 +275,7 @@ impl AppState {
                         .display()
                         .to_string(),
                     is_default_dir: instance.dir.is_none(),
+                    can_delete_files: self.dirs().deletable(&inner.settings, instance).is_ok(),
                     active: inner.settings.active_instance.as_deref()
                         == Some(instance.name.as_str()),
                     selected_version: instance.selected_version.clone(),
@@ -307,17 +336,25 @@ async fn save_settings(
             .filter(|raw| !raw.is_empty())
     };
 
-    let requested_dir = normalize(input.game_dir).map(PathBuf::from);
-
-    // 自定义目录不可写时直接报错，而不是静默回退——用户刚选完就回退会让人困惑。
-    if let Some(dir) = &requested_dir {
-        settings::ensure_writable(dir)
-            .map_err(|error| format!("{} 不可写：{error}", dir.display()))?;
-    }
-
-    // 保留已有选择与实例列表：保存设置是表单提交，不该顺手把「上次玩的版本」
-    // 清掉，也不该把别的实例抹掉。表单里的游戏目录只作用于**当前实例**。
+    let _edit = state.edit_settings()?;
     let previous = state.settings_snapshot()?;
+    let mut requested_dir = normalize(input.game_dir).map(PathBuf::from);
+    // 普通偏好（如镜像）允许在安装时保存；只有修改目录才需要等待。
+    let _change = if previous.active().and_then(|item| item.dir.as_ref()) != requested_dir.as_ref()
+    {
+        let guard = state.use_directory()?;
+        let name = previous.active_instance.as_deref().unwrap_or_default();
+        if let Some(dir) = &requested_dir {
+            requested_dir = Some(state.dirs().custom(&previous, name, dir)?);
+        } else {
+            state.dirs().check_default(&previous, name)?;
+        }
+        Some(guard)
+    } else {
+        None
+    };
+
+    // 表单里的游戏目录只作用于当前实例。
     let mut saved = previous.clone();
     saved.player_name = normalize(input.player_name);
     saved.memory_mb = input.memory_mb;
@@ -348,13 +385,23 @@ fn remember_selection(
     version: Option<String>,
     loader: Option<String>,
     loader_kind: Option<String>,
+    instance: Option<String>,
 ) -> Result<(), String> {
+    let _edit = state.edit_settings()?;
     let mut inner = state
         .inner
         .write()
         .map_err(|_| "内部状态锁已中毒".to_owned())?;
 
+    if let Some(name) = instance
+        && Some(&name) != inner.settings.active_instance.as_ref()
+    {
+        return Err(format!("当前实例已切换，未保存「{name}」的选择"));
+    }
     let saved = inner.settings.with_selection(version, loader, loader_kind);
+    if saved == inner.settings {
+        return Ok(());
+    }
     settings::save(&state.config_path, &saved).map_err(|error| format!("保存选择失败：{error}"))?;
     inner.settings = saved;
 
@@ -368,8 +415,21 @@ fn apply_settings(state: &AppState, next: settings::Settings) -> Result<Settings
     // 校验放在写盘之前：任何一项不合法都不该留下半套配置。
     next.validate()?;
 
-    let (game_dir, fallback_reason) =
-        resolve_game_dir(&next, &state.install_dir, &state.fallback_dir);
+    // 只改下载源等偏好时保留当前实际目录。运行中可写性改变不能让游戏悄悄换目录。
+    let (game_dir, fallback_reason) = {
+        let current = state
+            .inner
+            .read()
+            .map_err(|_| "内部状态锁已中毒".to_owned())?;
+        if current.settings.active().and_then(|item| item.dir.as_ref())
+            == next.active().and_then(|item| item.dir.as_ref())
+        {
+            (current.game_dir.clone(), current.fallback_reason.clone())
+        } else {
+            drop(current);
+            resolve_game_dir(&next, &state.install_dir, &state.fallback_dir)
+        }
+    };
     let downloader = HttpDownloader::with_source(&game_dir, next.download_source())
         .map_err(|error| format!("无法在 {} 初始化下载器：{error}", game_dir.display()))?;
 
@@ -417,27 +477,28 @@ fn create_instance(
     name: String,
     dir: Option<String>,
 ) -> Result<SettingsView, String> {
+    let _edit = state.edit_settings()?;
+    let _change = state.use_directory()?;
     let name = name.trim().to_owned();
     if name.is_empty() {
         return Err("实例名不能为空".to_owned());
     }
 
     let mut next = state.settings_snapshot()?;
+    if name.chars().count() > settings::MAX_INSTANCE_NAME_LEN {
+        return Err(format!(
+            "实例名不能超过 {} 个字符",
+            settings::MAX_INSTANCE_NAME_LEN
+        ));
+    }
     if next.instances.iter().any(|instance| instance.name == name) {
         return Err(format!("实例名已存在：{name}"));
     }
 
-    // 没指定目录时落在 `<安装目录>/instances/<名字>`。新建实例一律带显式目录，
-    // 否则多个实例会指向同一个默认目录，切换看起来毫无反应。
-    let requested = match dir.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) {
-        Some(raw) => PathBuf::from(raw),
-        None => state
-            .install_dir
-            .join("instances")
-            .join(safe_dir_name(&name)),
+    let dir = match dir.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) {
+        Some(raw) => state.dirs().custom(&next, &name, Path::new(raw))?,
+        None => state.dirs().allocate(&next, &name)?,
     };
-    let dir = settings::ensure_writable(&requested)
-        .map_err(|error| format!("{} 不可写：{error}", requested.display()))?;
 
     next.instances.push(settings::Instance {
         name: name.clone(),
@@ -457,6 +518,8 @@ fn switch_instance(
     state: tauri::State<'_, AppState>,
     name: String,
 ) -> Result<SettingsView, String> {
+    let _edit = state.edit_settings()?;
+    let _change = state.use_directory()?;
     let mut next = state.settings_snapshot()?;
     if !next.instances.iter().any(|instance| instance.name == name) {
         return Err(format!("实例不存在：{name}"));
@@ -475,6 +538,7 @@ fn rename_instance(
     from: String,
     to: String,
 ) -> Result<SettingsView, String> {
+    let _edit = state.edit_settings()?;
     let to = to.trim().to_owned();
     if to.is_empty() {
         return Err("实例名不能为空".to_owned());
@@ -502,14 +566,15 @@ fn rename_instance(
 
 /// 从列表里移除实例。
 ///
-/// **只移除记录，不删文件**：游戏目录里可能有存档，误删无法挽回。
-/// 要腾空间请用户自己删目录。
+/// 默认只移除记录。用户额外确认且目录独立、归属明确时，才一起删除文件。
 #[tauri::command]
 fn delete_instance(
     state: tauri::State<'_, AppState>,
     name: String,
     delete_files: Option<bool>,
 ) -> Result<SettingsView, String> {
+    let _edit = state.edit_settings()?;
+    let _change = state.use_directory()?;
     let mut next = state.settings_snapshot()?;
     if next.instances.len() <= 1 {
         return Err("至少要保留一个实例".to_owned());
@@ -522,40 +587,24 @@ fn delete_instance(
     else {
         return Err(format!("实例不存在：{name}"));
     };
-    let removed = next.instances[index].clone();
-
-    // 删文件是不可逆的，所以先把所有「不能删」的情况挡在前面，再动手。
-    if delete_files.unwrap_or(false) {
-        let Some(dir) = removed.dir.clone() else {
-            return Err("这个实例指向默认游戏目录，已跳过删除文件".to_owned());
-        };
-        if dir == settings::default_game_dir(&state.install_dir) {
-            return Err(format!(
-                "{} 是默认游戏目录，删掉会连带默认实例的数据，已跳过删除文件",
-                dir.display()
-            ));
-        }
-        // 另一个实例也在用同一个目录时，删掉等于删了别人的存档。
-        if next
-            .instances
-            .iter()
-            .any(|other| other.name != name && other.dir.as_ref() == Some(&dir))
-        {
-            return Err(format!(
-                "另一个实例也在使用 {}，不能删除这个目录",
-                dir.display()
-            ));
-        }
-        std::fs::remove_dir_all(&dir)
-            .map_err(|error| format!("删除 {} 失败：{error}", dir.display()))?;
-    }
+    let target = if delete_files.unwrap_or(false) {
+        Some(state.dirs().deletable(&next, &next.instances[index])?)
+    } else {
+        None
+    };
 
     next.instances.remove(index);
     if next.active_instance.as_deref() == Some(name.as_str()) {
         next.active_instance = next.instances.first().map(|instance| instance.name.clone());
     }
 
-    apply_settings(&state, next)
+    // 配置无效或无法写盘时，必须保留原目录及其存档。
+    let view = apply_settings(&state, next)?;
+    if let Some(dir) = target {
+        std::fs::remove_dir_all(&dir)
+            .map_err(|error| format!("已移除实例，但删除 {} 失败：{error}", dir.display()))?;
+    }
+    Ok(view)
 }
 
 /// 列出本机可用的 Java，供设置页选择。
@@ -767,6 +816,8 @@ pub fn run() {
                     fallback_reason,
                     downloader: Arc::clone(&downloader),
                 }),
+                settings_edit: Mutex::new(()),
+                directory_use: tokio::sync::RwLock::new(()),
                 game: Arc::new(Mutex::new(None)),
                 auth: auth::Auth::new(),
             });

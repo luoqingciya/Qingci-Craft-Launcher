@@ -302,12 +302,9 @@ pub fn load(path: &Path) -> Settings {
 
 /// 写入配置文件。
 pub fn save(path: &Path, settings: &Settings) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let raw = serde_json::to_string_pretty(settings)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    std::fs::write(path, raw)
+    qcl_net::write_atomic(path, raw.as_bytes())
 }
 
 /// 确认目录存在且可写，返回规范化后的路径。
@@ -317,10 +314,7 @@ pub fn save(path: &Path, settings: &Settings) -> std::io::Result<()> {
 pub fn ensure_writable(dir: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
 
-    let probe = dir.join(".qcl-write-test");
-    std::fs::write(&probe, b"")?;
-    // 探测文件残留会污染用户目录，失败也不影响结论（目录本身可写）。
-    let _ = std::fs::remove_file(&probe);
+    probe_write(dir)?;
 
     // 规范化：用户在对话框里选的路径可能带 `..` 或符号链接。
     //
@@ -337,13 +331,26 @@ pub fn ensure_writable(dir: &Path) -> std::io::Result<PathBuf> {
 /// 判断便携版该把设置放在 exe 旁边还是退回用户目录时用它——探测过程本身不能
 /// 在 Program Files 这类地方留下东西。
 pub fn is_writable(dir: &Path) -> bool {
-    let probe = dir.join(".qcl-write-test");
-    match std::fs::write(&probe, b"") {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&probe);
-            true
+    probe_write(dir).is_ok()
+}
+
+// 独占创建，只移除本次探测创建的文件。旧临时文件或同名用户文件不能被截断。
+fn probe_write(dir: &Path) -> std::io::Result<()> {
+    let mut path = dir.join(".qcl-write-test");
+    let mut index = 0;
+    loop {
+        match std::fs::File::create_new(&path) {
+            Ok(file) => {
+                drop(file);
+                let _ = std::fs::remove_file(path);
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                index += 1;
+                path = dir.join(format!(".qcl-write-test-{index}"));
+            }
+            Err(error) => return Err(error),
         }
-        Err(_) => false,
     }
 }
 
@@ -465,6 +472,17 @@ mod tests {
             dunce::canonicalize(&resolved).expect("应能规范化"),
             dunce::canonicalize(&target).expect("应能规范化")
         );
+    }
+
+    #[test]
+    fn writable_probe_preserves_a_preexisting_file() {
+        let dir = TempDir::new().unwrap();
+        let existing = dir.path().join(".qcl-write-test");
+        std::fs::write(&existing, b"keep").unwrap();
+        assert!(super::is_writable(dir.path()));
+        ensure_writable(dir.path()).unwrap();
+        assert_eq!(std::fs::read(existing).unwrap(), b"keep");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

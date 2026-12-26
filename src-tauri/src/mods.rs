@@ -156,6 +156,7 @@ pub async fn install_mod(
     version: String,
     loader: String,
 ) -> Result<Vec<String>, String> {
+    let _directory = state.use_directory()?;
     let (downloader, _game_dir) = state.context()?;
 
     qcl_mods::install_with_dependencies(downloader, &project_id, &version, &loader)
@@ -243,6 +244,7 @@ pub async fn mod_dependencies(
 /// 界面传来的名字同样不可信。
 #[tauri::command]
 pub fn remove_mod(state: tauri::State<'_, AppState>, filename: String) -> Result<(), String> {
+    let _directory = state.use_directory()?;
     let (_, game_dir) = state.context()?;
     qcl_mods::remove(&game_dir, &filename).map_err(|error| error.to_string())
 }
@@ -332,6 +334,7 @@ pub async fn update_mod(
     version: String,
     loader: String,
 ) -> Result<Vec<String>, String> {
+    let _directory = state.use_directory()?;
     let (downloader, game_dir) = state.context()?;
 
     let installed = qcl_mods::install_with_dependencies(downloader, &project_id, &version, &loader)
