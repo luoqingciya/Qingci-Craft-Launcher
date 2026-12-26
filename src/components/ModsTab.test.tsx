@@ -100,6 +100,27 @@ describe("ModsTab", () => {
     expect(screen.getByText("高性能渲染引擎")).toBeInTheDocument();
   });
 
+  it("显示当前实例，搜索期间不会误装上次结果或更改筛选条件", async () => {
+    listModCategories.mockResolvedValue([{ id: "tech", label: "科技" }]);
+    let finish!: (outcome: unknown) => void;
+    searchMods.mockResolvedValueOnce({ query: "sodium", hits: HITS })
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    render(<ModsTab version="26.3" loader={FABRIC} instance="我的实例" />);
+    expect(screen.getByText(/当前实例 · 我的实例/)).toBeInTheDocument();
+    expect(screen.getByText("26.3 · Fabric 0.20.1")).toBeInTheDocument();
+    const input = screen.getByRole("textbox", { name: "搜索 Modrinth 模组" });
+    await userEvent.type(input, "sodium{Enter}");
+    expect(await screen.findByText("Sodium")).toBeInTheDocument();
+    await userEvent.clear(input);
+    await userEvent.type(input, "new{Enter}");
+    expect(screen.queryByRole("button", { name: "安装" })).toBeNull();
+    expect(input).toHaveAttribute("readonly");
+    expect(screen.getByRole("button", { name: "科技" })).toBeDisabled();
+    await act(async () => finish({ query: "new", hits: [] }));
+    expect(input).not.toHaveAttribute("readonly");
+    expect(screen.getByRole("status")).toHaveTextContent("没有找到适配");
+  });
+
   it.each([
     { kind: "forge", label: "Forge 47.3.0", version: "1.20.1" },
     { kind: "neoforge", label: "NeoForge 21.1.72", version: "1.21.1" },
@@ -422,6 +443,23 @@ describe("更新检查", () => {
 });
 
 describe("布局密度", () => {
+  it("子标签采用单一 Tab 停靠点，方向键切页并移动焦点", async () => {
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
+    const search = screen.getByRole("tab", { name: "搜索" });
+    const local = await screen.findByRole("tab", { name: "已安装 0" });
+    expect(search.tabIndex).toBe(0);
+    expect(local.tabIndex).toBe(-1);
+    search.focus();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(local).toHaveFocus();
+    expect(local).toHaveAttribute("aria-selected", "true");
+    expect(local.tabIndex).toBe(0);
+    expect(search.tabIndex).toBe(-1);
+    await userEvent.keyboard("{ArrowLeft}");
+    expect(search).toHaveFocus();
+    expect(screen.getByRole("search")).toBeInTheDocument();
+  });
+
   it("默认停在搜索页，切到「已安装」才显示列表", async () => {
     listMods.mockResolvedValue([installed("sodium.jar", "AANobbMI")]);
     render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
@@ -473,7 +511,13 @@ describe("布局密度", () => {
     expect(screen.queryByRole("button", { name: "分类8" })).not.toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: /更多 4/ }));
-    expect(screen.getByRole("button", { name: "分类8" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "分类8" }));
+    await userEvent.click(screen.getByRole("button", { name: "收起", expanded: true }));
+    const selected = screen.getByRole("button", { name: "分类8", pressed: true });
+    expect(screen.getByRole("button", { name: "更多 3", expanded: false })).toBeInTheDocument();
+    await userEvent.click(selected);
+    expect(screen.queryByRole("button", { name: "分类8" })).toBeNull();
+    expect(screen.getByRole("button", { name: "更多 4" })).toBeInTheDocument();
   });
 });
 
@@ -601,6 +645,60 @@ describe("不兼容提示", () => {
 });
 
 describe("切换实例后已装列表", () => {
+  it("回页保留关键词，重读已装文件后清除失效的检查结论和删除确认", async () => {
+    listMods.mockResolvedValueOnce([installed("old.jar", "old")])
+      .mockResolvedValueOnce([installed("new.jar", "new")]);
+    const props = { version: "26.3", loader: FABRIC, instance: "默认" };
+    const { rerender } = render(<ModsTab {...props} />);
+    await userEvent.type(screen.getByRole("textbox"), "sodium");
+    await userEvent.click(await screen.findByRole("tab", { name: "已安装 1" }));
+    await userEvent.click(screen.getByRole("button", { name: "检查更新" }));
+    expect(await screen.findByText("所有模组都是最新版本")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "删除" }));
+    rerender(<ModsTab {...props} active={false} />);
+    expect(listMods).toHaveBeenCalledTimes(1);
+    rerender(<ModsTab {...props} active />);
+    expect(screen.queryByText("old.jar")).toBeNull();
+    expect(await screen.findByText("new.jar")).toBeInTheDocument();
+    expect(screen.queryByText("所有模组都是最新版本")).toBeNull();
+    expect(screen.queryByText("确认删除")).toBeNull();
+    await userEvent.click(screen.getByRole("tab", { name: "搜索" }));
+    expect(screen.getByRole("textbox")).toHaveValue("sodium");
+  });
+
+  it("后台检查晚于新文件列表返回时丢弃过期结论并解锁操作", async () => {
+    let finish!: (response: unknown) => void;
+    checkModUpdates.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    listMods.mockResolvedValueOnce([installed("old.jar", "old")])
+      .mockResolvedValueOnce([installed("new.jar", "new")]);
+    const props = { version: "26.3", loader: FABRIC, instance: "默认" };
+    const { rerender } = render(<ModsTab {...props} />);
+    await userEvent.click(await screen.findByRole("tab", { name: "已安装 1" }));
+    await userEvent.click(screen.getByRole("button", { name: "检查更新" }));
+    rerender(<ModsTab {...props} active={false} />);
+    rerender(<ModsTab {...props} active />);
+    await screen.findByText("new.jar");
+    await act(async () => finish({ updates: [], incompatible: [], failed: [] }));
+    expect(screen.queryByText("所有模组都是最新版本")).toBeNull();
+    expect(screen.getByRole("button", { name: "检查更新" })).toBeEnabled();
+  });
+
+  it("后台完成的安装提示在切回模组页后仍然可见", async () => {
+    let finish!: (paths: string[]) => void;
+    installMod.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    searchMods.mockResolvedValue({ query: "sodium", hits: HITS.slice(0, 1) });
+    const props = { version: "26.3", loader: FABRIC, instance: "默认" };
+    const { rerender } = render(<ModsTab {...props} />);
+    await userEvent.type(screen.getByRole("textbox"), "sodium{Enter}");
+    await userEvent.click(await screen.findByRole("button", { name: "安装" }));
+    rerender(<ModsTab {...props} active={false} />);
+    listMods.mockResolvedValue([installed("sodium.jar", HITS[0].projectId)]);
+    await act(async () => finish(["mods/sodium.jar"]));
+    rerender(<ModsTab {...props} active />);
+    expect(await screen.findByRole("button", { name: "已安装" })).toBeDisabled();
+    expect(screen.getByText("已安装到 mods/sodium.jar")).toHaveAttribute("role", "status");
+  });
+
   it("重新读一次，不会停在切换前的实例上", async () => {
     // `mods/` 每个实例各一份。原来 effect 依赖为空数组，切实例后标题变了、
     // 列表没变——看起来像「把所有实例的模组都列出来了」。

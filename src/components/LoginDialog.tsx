@@ -3,6 +3,7 @@
 // 附加条款（第 7 条）：见 ADDITIONAL-TERMS.md
 
 import type { LoginPhase } from "../lib/useAccount";
+import { useModal } from "../lib/useModal";
 import { ExternalLink } from "./ExternalLink";
 
 /**
@@ -13,22 +14,22 @@ import { ExternalLink } from "./ExternalLink";
  * 界面上没有「检查一下」这种按钮：那会把协议细节漏到界面里。
  */
 export function LoginDialog({ phase, onCancel }: { phase: LoginPhase; onCancel: () => void }) {
+  const modal = useModal(onCancel, phase.kind !== "idle");
   if (phase.kind === "idle") {
     return null;
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-6">
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="登录微软账号"
-        className="w-full max-w-[420px] rounded-2xl bg-[var(--color-surface)] p-6 shadow-2xl ring-1 ring-inset ring-[var(--color-border-subtle)]"
-      >
-        <h2 className="text-[16px] font-semibold">登录微软账号</h2>
-
+    <dialog
+      {...modal}
+      aria-modal="true"
+      aria-label="登录微软账号"
+      className="fixed inset-0 m-auto max-h-[calc(100vh-3rem)] w-[420px] max-w-[92%] flex-col overflow-hidden rounded-2xl bg-[var(--color-surface)] p-6 text-[var(--color-text-primary)] shadow-2xl ring-1 ring-inset ring-[var(--color-border-subtle)] open:flex backdrop:bg-black/40"
+    >
+      <h2 className="shrink-0 text-[16px] font-semibold">登录微软账号</h2>
+      <div tabIndex={phase.kind === "failed" ? 0 : undefined} aria-live="polite" className="min-h-0 overflow-y-auto overscroll-contain [overflow-wrap:anywhere]">
         {phase.kind === "starting" && (
-          <p className="mt-3 flex items-center gap-2 text-[13px] text-[var(--color-text-secondary)]">
+          <p className="mt-3 flex items-center gap-2 text-[14px] text-[var(--color-text-secondary)]">
             <Spinner />
             正在向微软申请登录代码…
           </p>
@@ -36,22 +37,22 @@ export function LoginDialog({ phase, onCancel }: { phase: LoginPhase; onCancel: 
 
         {phase.kind === "code" && (
           <>
-            <p className="mt-3 text-[13px] leading-relaxed text-[var(--color-text-secondary)]">
+            <p className="mt-3 text-[14px] leading-relaxed text-[var(--color-text-secondary)]">
               在浏览器中打开下面的网址，输入代码完成登录。启动器不需要你的密码。
             </p>
 
             <div className="mt-4 rounded-xl bg-[var(--color-surface-raised)] p-4 ring-1 ring-inset ring-[var(--color-border-subtle)]">
-              <div className="text-[12px] text-[var(--color-text-muted)]">代码</div>
-              <div className="mt-1 select-all font-mono text-[26px] tracking-[0.12em] text-[var(--color-text-primary)]">
+              <div className="text-[13px] text-[var(--color-text-muted)]">代码</div>
+              <div className="mt-1 select-all font-mono break-all text-[26px] tracking-[0.12em] text-[var(--color-text-primary)]">
                 {phase.userCode}
               </div>
-              <div className="mt-3 text-[12px] text-[var(--color-text-muted)]">网址</div>
-              <ExternalLink href={phase.verificationUri} className="mt-0.5 block break-all text-[13px] text-[var(--color-accent-text)] hover:underline">
+              <div className="mt-3 text-[13px] text-[var(--color-text-muted)]">网址</div>
+              <ExternalLink href={phase.verificationUri} className="mt-0.5 block break-all text-[14px] text-[var(--color-accent-text)] hover:underline">
                 {phase.verificationUri}
               </ExternalLink>
             </div>
 
-            <p className="mt-3 flex items-center gap-2 text-[12px] text-[var(--color-text-secondary)]">
+            <p className="mt-3 flex items-center gap-2 text-[13px] text-[var(--color-text-secondary)]">
               <Spinner />
               等待你在浏览器里完成登录…
             </p>
@@ -59,20 +60,17 @@ export function LoginDialog({ phase, onCancel }: { phase: LoginPhase; onCancel: 
         )}
 
         {phase.kind === "failed" && (
-          <p className="mt-3 break-words text-[13px] text-[var(--color-danger)]">{phase.message}</p>
+          <p className="mt-3 select-text text-[14px] text-[var(--color-danger)]">{phase.message}</p>
         )}
-
-        <div className="mt-5 flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={onCancel}
-            className="rounded-lg px-3.5 py-1.5 text-[13px] text-[var(--color-text-secondary)] ring-1 ring-inset ring-[var(--color-border-strong)] transition-colors hover:bg-[var(--color-surface-hover)]"
-          >
-            {phase.kind === "failed" ? "关闭" : "取消"}
-          </button>
-        </div>
       </div>
-    </div>
+      <button
+        type="button"
+        onClick={onCancel}
+        className="mt-5 shrink-0 self-end rounded-lg px-4 py-2 text-[14px] text-[var(--color-text-secondary)] ring-1 ring-inset ring-[var(--color-border-strong)] transition-colors hover:bg-[var(--color-surface-hover)]"
+      >
+        {phase.kind === "failed" ? "关闭" : "取消"}
+      </button>
+    </dialog>
   );
 }
 
@@ -80,7 +78,7 @@ function Spinner() {
   return (
     <span
       aria-hidden="true"
-      className="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-[var(--color-border-strong)] border-t-[var(--color-accent)]"
+      className="inline-block h-3.5 w-3.5 shrink-0 motion-safe:animate-spin rounded-full border-2 border-[var(--color-border-strong)] border-t-[var(--color-accent)]"
     />
   );
 }

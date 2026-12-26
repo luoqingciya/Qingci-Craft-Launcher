@@ -194,7 +194,7 @@ function UpdateRow({
       )}
 
       {update.kind === "available" && update.info.notes && (
-        <p className="max-h-44 select-text overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere] text-[13px] leading-relaxed text-[var(--color-text-muted)]">
+        <p tabIndex={0} className="max-h-44 select-text overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere] text-[13px] leading-relaxed text-[var(--color-text-muted)]">
           {update.info.notes}
         </p>
       )}
@@ -229,7 +229,7 @@ function UpdateRow({
       )}
 
       {update.kind === "error" && (
-        <p role="alert" className="max-h-32 select-text overflow-y-auto break-all text-[13px] text-[var(--color-danger)]">{update.message}</p>
+        <p tabIndex={0} role="alert" className="max-h-32 select-text overflow-y-auto break-all text-[13px] text-[var(--color-danger)]">{update.message}</p>
       )}
     </div>
   );

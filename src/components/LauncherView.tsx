@@ -187,6 +187,7 @@ export function LauncherView({
 }) {
   const [tab, setTab] = useState<Tab>("home");
   const [settingsDirty, setSettingsDirty] = useState(false);
+  const [visitedMods, setVisitedMods] = useState(false);
   const [modsBusy, setModsBusy] = useState(false);
 
   // 回到启动页时刷新模组数量：在模组页装完/删完，这里应该立刻反映出来。
@@ -289,7 +290,10 @@ export function LauncherView({
                 aria-controls={active ? `panel-${item.id}` : undefined}
                 tabIndex={active ? 0 : -1}
                 aria-selected={active}
-                onClick={() => setTab(item.id)}
+                onClick={() => {
+                  if (item.id === "mods") setVisitedMods(true);
+                  setTab(item.id);
+                }}
                 className={`relative flex items-center gap-2 rounded-lg px-3.5 py-2 text-[14px] transition-colors disabled:opacity-50 ${
                   active
                     ? "bg-[var(--color-accent-soft)] font-medium text-[var(--color-accent-text)]"
@@ -368,7 +372,7 @@ export function LauncherView({
               </button>
             )}
             {!settings && settingsError && (
-              <p role="alert" className="mb-3 max-h-28 select-text overflow-y-auto text-[13px] text-[var(--color-danger)] [overflow-wrap:anywhere]">
+              <p tabIndex={0} role="alert" className="mb-3 max-h-28 select-text overflow-y-auto text-[13px] text-[var(--color-danger)] [overflow-wrap:anywhere]">
                 读取设置失败：{settingsError}
               </p>
             )}
@@ -392,11 +396,12 @@ export function LauncherView({
         </div>
       )}
 
-      {/* 操作还在进行时保留模组页，切回后仍能看到进度，也不能重复提交。 */}
-      {(tab === "mods" || modsBusy) && (
+      {/* 首次访问后保留搜索和后台操作反馈，按实例重建。 */}
+      {visitedMods && (
         <div role="tabpanel" id="panel-mods" aria-labelledby="tab-mods" hidden={tab !== "mods"} className="min-h-0 flex-1 overflow-y-auto bg-gradient-to-br from-[var(--color-canvas-from)] to-[var(--color-canvas-to)]">
           {/* 切实例或加载器时同时清掉上一组搜索结果、依赖缓存和更新报告。 */}
           <ModsTab
+            active={tab === "mods"}
             key={JSON.stringify([settings?.activeInstance, settings?.gameDir, selected, loaderKind, loader])}
             locked={busy || running || savingSettings}
             onBusyChange={setModsBusy}
