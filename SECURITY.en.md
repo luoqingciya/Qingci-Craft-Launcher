@@ -25,21 +25,19 @@ risk, not as an empty promise on a wishlist.
 
 ### Implemented
 
-1. **Download integrity**: every file fetched from Mojang endpoints is verified against the official
-   SHA-1. Files with a missing or mismatching digest are never used.
+1. The launcher checks the **integrity** of the client JAR, libraries, natives and asset
+   objects against SHA-1 digests in the version metadata and asset index. It caches the original
+   vanilla JSON after verifying its manifest digest, preserving the mappings needed by loaders.
 2. **Path traversal protection**: extracting assets and natives rejects `..`, leading `/`, drive
    letters and backslashes, so nothing is written outside the game directory. Directory names derived
    from an instance name keep only letters, digits and `-` `_`, so a `../` in the name cannot escape
    `instances/` either.
-3. **No unverified execution**: the game is launched only from official artifacts; loader
-   libraries are verified the same way — Fabric against the digests in its meta profile,
-   Forge / NeoForge against the per-library SHA-1 in `install_profile` (all 46 libraries for
-   1.20.1 and all 88 for 21.1.72 carry one), falling back to another mirror on mismatch.
-   Installing a loader also executes upstream processor jars (`installertools`, `jarsplitter`,
-   `AutoRenamingTool`, `SpecialSource`, `binarypatcher`); they come from `libraries` too and are
-   SHA-1 verified before they run, with arguments assembled by us from `install_profile`.
-   Forge processor outputs (`-slim.jar`, `-client.jar`, …) are produced locally by upstream
-   tooling rather than downloaded, so they are not digest-checked.
+3. The launcher verifies **Fabric** dependencies using digests from the profile or Maven. For the
+   Forge and NeoForge installer JAR, the launcher checks only the archive structure and installation
+   profile. **These checks cannot establish the publisher's identity.** The launcher checks cached
+   and downloaded prerequisites against SHA-1 digests when `install_profile` supplies them. Some
+   processor dependencies lack digests, and locally generated outputs can also go unchecked.
+   Installation runs Java code supplied by upstream projects.
 4. **Mod download verification**: mods from Modrinth must carry a valid SHA-1 before anything is
    downloaded; remote file names are rejected if they contain path separators or `..`, so nothing is
    written outside `mods/`. **Dependencies installed automatically go through the same path** — being
@@ -60,27 +58,23 @@ risk, not as an empty promise on a wishlist.
 
 ### Trust boundary of the download source
 
-Downloads come from Mojang's official endpoints by default. Settings can switch to the
-[BMCLAPI](https://bmclapidoc.bangbang93.com/) mirror — a third-party service, so **switching means
-handing that trust to it**:
+Automatic mode starts with the original source and may fall back to
+[BMCLAPI](https://bmclapidoc.bangbang93.com/), a third-party mirror. Prefer BMCLAPI reverses the
+order. Either mode can obtain both a manifest and its files from the mirror. SHA-1 verifies that
+the file matches the manifest. When a single service supplies both, you still need to trust it.
 
-- The mirror only rewrites addresses; verification is unchanged: every file is still checked against
-  the SHA-1 in the manifest.
-- But **the manifest itself may also come from the mirror**. An attacker in control of the mirror
-  could change a file and its digest together, in which case the SHA-1 check proves the download was
-  not corrupted, not that it came from Mojang.
-- So this trades **authenticity for availability**: the mirror only makes sense when the official
-  endpoints are unreachable, and official stays the default.
-- **A failing mirror falls back to official automatically**: on connection failure, an explicit failure
-  status, **and on a SHA-1 mismatch after download**. A redirect is not a failure — that is normal
-  mirror behaviour. The last case matters most: if the mirror answers 200 with the wrong bytes,
-  retrying the same mirror can only ever yield the same wrong bytes, which would turn checksum
-  verification into "it reports the problem but never recovers". This is not just about UX either:
-  BMCLAPI's metadata endpoints 302 to `bmclapi*.sakura.sld.tw`, and those nodes reset outright on some
-  networks. Without the fallback, switching to the mirror would leave the user unable to even list
-  versions.
+Official only disables automatic fallback to BMCLAPI and skips download URLs in manifests
+that point directly to `bmclapi2.bangbang93.com`. Redirects and separate installers may
+still point to other hosts. Clicking **Test download sources**
+explicitly requests the public version manifest from both services. The progress panel reports
+successful entry points. The CDN that delivered the content may differ.
 
-The UI credits the mirror in **two** places: in Settings when it is selected, and next to the download progress bar. The latter is not optional — BMCLAPI's terms require the source to be shown "in the download UI or another visible part", and a note buried in Settings is invisible to anyone who never opens it.
+### Removing instance directories
+
+**Remove only** leaves files on disk. Folder deletion requires a direct child of a managed
+`instances/` directory with a `.qcl-instance` file and no overlap with the default, fallback
+or other instance directories. Older instances without this marker can only be removed from
+the list. The backend rechecks the directory and saves the configuration before deleting files.
 
 ### Token for the name database
 
