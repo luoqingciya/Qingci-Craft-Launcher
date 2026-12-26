@@ -185,21 +185,22 @@ export function LauncherView({
   onDeleteInstance: (name: string, deleteFiles: boolean) => void;
 }) {
   const [tab, setTab] = useState<Tab>("home");
+  const [modsBusy, setModsBusy] = useState(false);
 
   // 回到启动页时刷新模组数量：在模组页装完/删完，这里应该立刻反映出来。
   // 切换实例由 App 那边负责刷新——实例是它的状态，放在这里只能靠「依赖它」硬触发。
   useEffect(() => {
-    if (tab === "home") {
+    if (tab === "home" && !modsBusy) {
       onRefreshModCount();
     }
-  }, [tab, onRefreshModCount]);
+  }, [tab, modsBusy, onRefreshModCount]);
   const [theme, setTheme] = useState<Theme>(loadTheme);
   const [picker, setPicker] = useState<"version" | "loader-kind" | "loader" | null>(null);
 
   const ready = versions.status === "ready";
   // 清单供选版本和显示发布日期使用。已选实例可以直接让后端从本地读取版本文件。
   const running = status.running;
-  const instanceLocked = busy || running;
+  const instanceLocked = busy || running || modsBusy;
   const selectionLocked = instanceLocked || savingSettings || !settings;
   const playerName = settings?.playerName ?? "Player";
 
@@ -332,7 +333,7 @@ export function LauncherView({
               selectedVersion={selectedVersion}
               loaderLabel={loaderLabel}
               hasLoader={Boolean(loader)}
-              busy={busy}
+              busy={busy || modsBusy}
               status={status}
               selectionLocked={selectionLocked}
               onPickVersion={() => setPicker("version")}
@@ -366,11 +367,16 @@ export function LauncherView({
         </div>
       )}
 
-      {tab === "mods" && (
-        <div className="min-h-0 flex-1 overflow-y-auto bg-gradient-to-br from-[var(--color-canvas-from)] to-[var(--color-canvas-to)]">
+      {/* 操作还在进行时保留模组页，切回后仍能看到进度，也不能重复提交。 */}
+      {(tab === "mods" || modsBusy) && (
+        <div hidden={tab !== "mods"} className="min-h-0 flex-1 overflow-y-auto bg-gradient-to-br from-[var(--color-canvas-from)] to-[var(--color-canvas-to)]">
+          {/* 切实例或加载器时同时清掉上一组搜索结果、依赖缓存和更新报告。 */}
           <ModsTab
+            key={JSON.stringify([settings?.activeInstance, settings?.gameDir, selected, loaderKind, loader])}
+            locked={busy || running || savingSettings}
+            onBusyChange={setModsBusy}
             version={selected}
-            loader={loader}
+            loader={loader ? { kind: loaderKind, label: loaderLabel } : null}
             instance={settings?.activeInstance ?? ""}
           />
         </div>

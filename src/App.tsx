@@ -324,11 +324,12 @@ export default function App() {
    *
    * 失败时置 `null` 而不是 0：0 会被读成「一个都没装」，那是错误信息。
    */
+  const modCountRequest = useRef(0);
   const refreshModCount = useCallback(async () => {
-    try {
-      setModCount((await listMods()).length);
-    } catch {
-      setModCount(null);
+    const request = ++modCountRequest.current;
+    const count = await listMods().then((items) => items.length, () => null);
+    if (request === modCountRequest.current) {
+      setModCount(count);
     }
   }, []);
 

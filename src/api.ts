@@ -464,6 +464,8 @@ export interface IncompatibleMod {
 
 /** 一次更新检查的结果。两半对用户的意义不同，所以分开返回。 */
 export interface UpdateReport {
+  /** 请求或解析失败，无法判断是否有更新的文件。 */
+  failed: string[];
   /** 有新版本的模组。 */
   updates: ModUpdate[];
   /** 当前版本/加载器下没有可用文件的模组。 */

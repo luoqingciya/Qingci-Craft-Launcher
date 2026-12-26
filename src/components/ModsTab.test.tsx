@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // 附加条款（第 7 条）：见 ADDITIONAL-TERMS.md
 
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ModsTab, formatDownloads } from "./ModsTab";
+
+const FABRIC = { kind: "fabric", label: "Fabric 0.20.1" } as const;
 
 const HITS = [
   {
@@ -65,7 +67,7 @@ beforeEach(() => {
   removeMod.mockReset();
   listModCategories.mockReset();
   checkModUpdates.mockReset();
-  checkModUpdates.mockResolvedValue({ updates: [], incompatible: [] });
+  checkModUpdates.mockResolvedValue({ failed: [], updates: [], incompatible: [] });
   updateMod.mockReset();
   listModCategories.mockResolvedValue([]);
   listMods.mockResolvedValue([]);
@@ -73,21 +75,21 @@ beforeEach(() => {
 
 describe("ModsTab", () => {
   it("原版（没有加载器）时提示先换加载器，而不是给一个装了也没用的入口", () => {
-    render(<ModsTab version="26.3" loader="" instance="默认" />);
+    render(<ModsTab version="26.3" loader={null} instance="默认" />);
 
     expect(screen.getByText(/原版，模组不会被加载/)).toBeInTheDocument();
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
   });
 
   it("没选版本时提示先选版本", () => {
-    render(<ModsTab version={null} loader="0.20.1" instance="默认" />);
+    render(<ModsTab version={null} loader={FABRIC} instance="默认" />);
 
     expect(screen.getByText(/先选择一个版本/)).toBeInTheDocument();
   });
 
   it("搜索时带上游戏版本与 fabric 分类", async () => {
     searchMods.mockResolvedValue({ query: "sodium", hits: HITS });
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
 
     await userEvent.type(screen.getByRole("textbox"), "sodium{Enter}");
 
@@ -98,12 +100,42 @@ describe("ModsTab", () => {
     expect(screen.getByText("高性能渲染引擎")).toBeInTheDocument();
   });
 
+  it.each([
+    { kind: "forge", label: "Forge 47.3.0", version: "1.20.1" },
+    { kind: "neoforge", label: "NeoForge 21.1.72", version: "1.21.1" },
+  ] as const)("$kind 搜索、依赖、安装和更新都用实例的加载器", async ({ kind, label, version }) => {
+    searchMods.mockResolvedValue({ query: "test", hits: [HITS[0]] });
+    installMod.mockResolvedValue(["mods/test.jar"]);
+    listMods.mockResolvedValueOnce([]).mockResolvedValue([installed("test.jar", "AANobbMI")]);
+    checkModUpdates.mockResolvedValue({
+      failed: [],
+      updates: [{
+        fileName: "test.jar", projectId: "AANobbMI", currentVersion: "1",
+        latestVersion: "2", latestFileName: "test2.jar",
+      }],
+      incompatible: [{ fileName: "old.jar", projectId: "old" }],
+    });
+    render(<ModsTab version={version} loader={{ kind, label }} instance="测试" />);
+    await userEvent.type(screen.getByRole("textbox"), "test{Enter}");
+    expect(searchMods).toHaveBeenCalledWith("test", version, kind, []);
+    await userEvent.click(await screen.findByRole("button", { name: "依赖" }));
+    expect(modDependencies).toHaveBeenCalledWith("AANobbMI", version, kind);
+    await userEvent.click(screen.getByRole("button", { name: "安装" }));
+    expect(installMod).toHaveBeenCalledWith("AANobbMI", version, kind);
+    await userEvent.click(await screen.findByRole("tab", { name: /已安装 1/ }));
+    await userEvent.click(screen.getByRole("button", { name: "检查更新" }));
+    expect(checkModUpdates).toHaveBeenCalledWith(version, kind);
+    expect(await screen.findByText(`1 个模组不适配 ${version} · ${label}`)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "更新" }));
+    expect(updateMod).toHaveBeenCalledWith("AANobbMI", "test.jar", version, kind);
+  });
+
   it("安装后提示落地路径并刷新已装列表", async () => {
     searchMods.mockResolvedValue({ query: "sodium", hits: HITS });
     installMod.mockResolvedValue(["mods/sodium.jar"]);
     listMods.mockResolvedValueOnce([]).mockResolvedValueOnce([installed("sodium.jar")]);
 
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
     await userEvent.type(screen.getByRole("textbox"), "sodium{Enter}");
     const buttons = await screen.findAllByRole("button", { name: "安装" });
     await userEvent.click(buttons[0]);
@@ -117,7 +149,7 @@ describe("ModsTab", () => {
 
   it("搜索失败时显示错误而不是空白", async () => {
     searchMods.mockRejectedValue("网络错误");
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
 
     await userEvent.type(screen.getByRole("textbox"), "x{Enter}");
 
@@ -129,7 +161,7 @@ describe("ModsTab", () => {
 
   it("上一次的结果不会留在失败的搜索下面", async () => {
     searchMods.mockResolvedValueOnce({ query: "sodium", hits: HITS });
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
 
     await userEvent.type(screen.getByRole("textbox"), "sodium{Enter}");
     expect(await screen.findByText("Sodium")).toBeInTheDocument();
@@ -143,7 +175,7 @@ describe("ModsTab", () => {
 
   it("没有结果时给出提示", async () => {
     searchMods.mockResolvedValue({ query: "zzz", hits: [] });
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
 
     await userEvent.type(screen.getByRole("textbox"), "zzz{Enter}");
 
@@ -151,7 +183,7 @@ describe("ModsTab", () => {
   });
 
   it("空查询不发请求", async () => {
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
 
     await userEvent.type(screen.getByRole("textbox"), "{Enter}");
 
@@ -172,7 +204,7 @@ describe("卸载", () => {
     listMods.mockResolvedValue([installed("sodium.jar")]);
     removeMod.mockResolvedValue(undefined);
 
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
     await userEvent.click(screen.getByRole("tab", { name: /已安装/ }));
     const deleteButton = await screen.findByRole("button", { name: "删除" });
 
@@ -187,7 +219,7 @@ describe("卸载", () => {
 
   it("可以取消删除", async () => {
     listMods.mockResolvedValue([installed("sodium.jar")]);
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
     await userEvent.click(screen.getByRole("tab", { name: /已安装/ }));
 
     await userEvent.click(await screen.findByRole("button", { name: "删除" }));
@@ -201,7 +233,7 @@ describe("卸载", () => {
     listMods.mockResolvedValue([installed("sodium.jar")]);
     removeMod.mockRejectedValue("文件被占用");
 
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
     await userEvent.click(screen.getByRole("tab", { name: /已安装/ }));
     await userEvent.click(await screen.findByRole("button", { name: "删除" }));
     await userEvent.click(screen.getByRole("button", { name: "确认删除" }));
@@ -216,7 +248,7 @@ describe("依赖", () => {
     // 主模组 + Fabric API 两个文件。
     installMod.mockResolvedValue(["mods/modmenu.jar", "mods/fabric-api.jar"]);
 
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
     await userEvent.type(screen.getByRole("textbox"), "modmenu{Enter}");
     const buttons = await screen.findAllByRole("button", { name: "安装" });
     await userEvent.click(buttons[0]);
@@ -228,7 +260,7 @@ describe("依赖", () => {
 describe("中文译名", () => {
   it("有译名时中文优先，英文作为副标题", async () => {
     searchMods.mockResolvedValue({ query: "sodium", hits: HITS });
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
 
     await userEvent.type(screen.getByRole("textbox"), "sodium{Enter}");
 
@@ -239,7 +271,7 @@ describe("中文译名", () => {
 
   it("没有译名时只显示英文，不显示空的中文名", async () => {
     searchMods.mockResolvedValue({ query: "sodium", hits: HITS });
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
 
     await userEvent.type(screen.getByRole("textbox"), "lithium{Enter}");
 
@@ -248,7 +280,7 @@ describe("中文译名", () => {
 
   it("提供在 Modrinth 查看原页的入口", async () => {
     searchMods.mockResolvedValue({ query: "sodium", hits: HITS });
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
 
     await userEvent.type(screen.getByRole("textbox"), "sodium{Enter}");
 
@@ -260,7 +292,7 @@ describe("中文译名", () => {
 describe("中文搜索与分类筛选", () => {
   it("中文输入被换成英文时给出提示", async () => {
     searchMods.mockResolvedValue({ query: "sodium", hits: HITS });
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
 
     await userEvent.type(screen.getByRole("textbox"), "钠{Enter}");
 
@@ -271,7 +303,7 @@ describe("中文搜索与分类筛选", () => {
 
   it("输入本身就是英文时不做多余提示", async () => {
     searchMods.mockResolvedValue({ query: "sodium", hits: HITS });
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
 
     await userEvent.type(screen.getByRole("textbox"), "sodium{Enter}");
 
@@ -286,7 +318,7 @@ describe("中文搜索与分类筛选", () => {
     ]);
     searchMods.mockResolvedValue({ query: "sodium", hits: HITS });
 
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
 
     const chip = await screen.findByRole("button", { name: "优化" });
     await userEvent.click(chip);
@@ -299,7 +331,7 @@ describe("中文搜索与分类筛选", () => {
 
   it("再点一次取消该分类", async () => {
     listModCategories.mockResolvedValue([{ id: "optimization", label: "优化" }]);
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
 
     const chip = await screen.findByRole("button", { name: "优化" });
     await userEvent.click(chip);
@@ -314,7 +346,7 @@ describe("纯分类浏览", () => {
     listModCategories.mockResolvedValue([{ id: "optimization", label: "优化" }]);
     searchMods.mockResolvedValue({ query: "", hits: HITS });
 
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
 
     const button = screen.getByRole("button", { name: "搜索" });
     expect(button).toBeDisabled();
@@ -327,7 +359,7 @@ describe("纯分类浏览", () => {
   });
 
   it("既没关键词也没分类时不发请求", async () => {
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
 
     expect(screen.getByRole("button", { name: "搜索" })).toBeDisabled();
     expect(searchMods).not.toHaveBeenCalled();
@@ -336,10 +368,10 @@ describe("纯分类浏览", () => {
 
 describe("更新检查", () => {
   it("没有更新时给出明确结论", async () => {
-    listMods.mockResolvedValue([installed("sodium.jar")]);
-    checkModUpdates.mockResolvedValue({ updates: [], incompatible: [] });
+    listMods.mockResolvedValue([installed("sodium.jar", "AANobbMI")]);
+    checkModUpdates.mockResolvedValue({ failed: [], updates: [], incompatible: [] });
 
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
     await userEvent.click(screen.getByRole("tab", { name: /已安装/ }));
     await userEvent.click(await screen.findByRole("button", { name: "检查更新" }));
 
@@ -348,8 +380,9 @@ describe("更新检查", () => {
   });
 
   it("有新版本时显示版本变化并可更新", async () => {
-    listMods.mockResolvedValue([installed("sodium-old.jar")]);
+    listMods.mockResolvedValue([installed("sodium-old.jar", "AANobbMI")]);
     checkModUpdates.mockResolvedValue({
+      failed: [],
       updates: [
         {
           fileName: "sodium-old.jar",
@@ -363,7 +396,7 @@ describe("更新检查", () => {
     });
     updateMod.mockResolvedValue(["mods/sodium-new.jar"]);
 
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
     await userEvent.click(screen.getByRole("tab", { name: /已安装/ }));
     await userEvent.click(await screen.findByRole("button", { name: "检查更新" }));
 
@@ -381,7 +414,7 @@ describe("更新检查", () => {
   });
 
   it("没有已装模组时不能点检查更新", async () => {
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
     await userEvent.click(screen.getByRole("tab", { name: /已安装/ }));
 
     expect(screen.getByRole("button", { name: "检查更新" })).toBeDisabled();
@@ -390,8 +423,8 @@ describe("更新检查", () => {
 
 describe("布局密度", () => {
   it("默认停在搜索页，切到「已安装」才显示列表", async () => {
-    listMods.mockResolvedValue([installed("sodium.jar")]);
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    listMods.mockResolvedValue([installed("sodium.jar", "AANobbMI")]);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
 
     // 两页分开：搜索结果与已装列表不再争同一块高度。
     expect(await screen.findByRole("tab", { name: /已安装 1/ })).toBeInTheDocument();
@@ -405,8 +438,9 @@ describe("布局密度", () => {
   });
 
   it("有更新时在子标签上标出数量，不用切页也能看到", async () => {
-    listMods.mockResolvedValue([installed("sodium-old.jar")]);
+    listMods.mockResolvedValue([installed("sodium-old.jar", "AANobbMI")]);
     checkModUpdates.mockResolvedValue({
+      failed: [],
       updates: [
         {
           fileName: "sodium-old.jar",
@@ -419,7 +453,7 @@ describe("布局密度", () => {
       incompatible: [],
     });
 
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
     await userEvent.click(screen.getByRole("tab", { name: /已安装/ }));
     await userEvent.click(await screen.findByRole("button", { name: "检查更新" }));
 
@@ -433,7 +467,7 @@ describe("布局密度", () => {
     }));
     listModCategories.mockResolvedValue(many);
 
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
 
     expect(await screen.findByRole("button", { name: "分类0" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "分类8" })).not.toBeInTheDocument();
@@ -450,7 +484,7 @@ describe("已安装标记来自后端清单", () => {
     searchMods.mockResolvedValue({ query: "sodium", hits: HITS });
     listMods.mockResolvedValue([installed("sodium-fabric-0.6.13.jar", "AANobbMI")]);
 
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
     await userEvent.type(screen.getByRole("textbox"), "sodium{Enter}");
 
     expect(await screen.findByRole("button", { name: "已安装" })).toBeDisabled();
@@ -462,7 +496,7 @@ describe("已安装标记来自后端清单", () => {
     searchMods.mockResolvedValue({ query: "sodium", hits: HITS });
     listMods.mockResolvedValue([installed("whatever.jar")]);
 
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
     await userEvent.type(screen.getByRole("textbox"), "sodium{Enter}");
 
     expect(await screen.findByText("钠")).toBeInTheDocument();
@@ -478,7 +512,7 @@ describe("依赖提示", () => {
       { projectId: "Ha28R6CL", title: null, installed: false },
     ]);
 
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
     await userEvent.type(screen.getByRole("textbox"), "sodium{Enter}");
     await screen.findByText("钠");
 
@@ -498,7 +532,7 @@ describe("依赖提示", () => {
     searchMods.mockResolvedValue({ query: "sodium", hits: HITS });
     modDependencies.mockResolvedValue([]);
 
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
     await userEvent.type(screen.getByRole("textbox"), "sodium{Enter}");
     await screen.findByText("钠");
 
@@ -510,13 +544,14 @@ describe("依赖提示", () => {
 
 describe("不兼容提示", () => {
   it("检查后列出不适配当前版本的模组", async () => {
-    listMods.mockResolvedValue([installed("old-mod.jar", "oldproject"), installed("sodium.jar")]);
+    listMods.mockResolvedValue([installed("old-mod.jar", "oldproject"), installed("sodium.jar", "AANobbMI")]);
     checkModUpdates.mockResolvedValue({
+      failed: [],
       updates: [],
       incompatible: [{ fileName: "old-mod.jar", projectId: "oldproject" }],
     });
 
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
     await userEvent.click(screen.getByRole("tab", { name: /已安装/ }));
     await userEvent.click(await screen.findByRole("button", { name: "检查更新" }));
 
@@ -528,10 +563,10 @@ describe("不兼容提示", () => {
   });
 
   it("全部兼容时不出现警告块", async () => {
-    listMods.mockResolvedValue([installed("sodium.jar")]);
-    checkModUpdates.mockResolvedValue({ updates: [], incompatible: [] });
+    listMods.mockResolvedValue([installed("sodium.jar", "AANobbMI")]);
+    checkModUpdates.mockResolvedValue({ failed: [], updates: [], incompatible: [] });
 
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
     await userEvent.click(screen.getByRole("tab", { name: /已安装/ }));
     await userEvent.click(await screen.findByRole("button", { name: "检查更新" }));
 
@@ -540,8 +575,9 @@ describe("不兼容提示", () => {
   });
 
   it("有更新又有不兼容时两件事都说", async () => {
-    listMods.mockResolvedValue([installed("sodium-old.jar"), installed("old-mod.jar")]);
+    listMods.mockResolvedValue([installed("sodium-old.jar", "AANobbMI"), installed("old-mod.jar", "oldproject")]);
     checkModUpdates.mockResolvedValue({
+      failed: [],
       updates: [
         {
           fileName: "sodium-old.jar",
@@ -554,7 +590,7 @@ describe("不兼容提示", () => {
       incompatible: [{ fileName: "old-mod.jar", projectId: "oldproject" }],
     });
 
-    render(<ModsTab version="26.3" loader="0.20.1" instance="默认" />);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
     await userEvent.click(screen.getByRole("tab", { name: /已安装/ }));
     await userEvent.click(await screen.findByRole("button", { name: "检查更新" }));
 
@@ -569,12 +605,104 @@ describe("切换实例后已装列表", () => {
     // `mods/` 每个实例各一份。原来 effect 依赖为空数组，切实例后标题变了、
     // 列表没变——看起来像「把所有实例的模组都列出来了」。
     const { rerender } = render(
-      <ModsTab version="26.2" loader="0.20.1" instance="26-2-f" />
+      <ModsTab version="26.2" loader={FABRIC} instance="26-2-f" />
     );
     await waitFor(() => expect(listMods).toHaveBeenCalledTimes(1));
 
-    rerender(<ModsTab version="26.2" loader="0.20.1" instance="另一个实例" />);
+    rerender(<ModsTab version="26.2" loader={FABRIC} instance="另一个实例" />);
 
     await waitFor(() => expect(listMods).toHaveBeenCalledTimes(2));
+  });
+});
+
+describe("检查范围与写操作", () => {
+  it("手动放入的文件无法检查，全部无来源时不发请求", async () => {
+    listMods.mockResolvedValue([installed("manual.jar")]);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
+    await userEvent.click(await screen.findByRole("tab", { name: "已安装 1" }));
+    expect(screen.getByText(/1 个模组没有 Modrinth 来源/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "检查更新" })).toBeDisabled();
+    expect(checkModUpdates).not.toHaveBeenCalled();
+  });
+
+  it("有手动文件时只报告可检查的模组，不对全部文件下结论", async () => {
+    listMods.mockResolvedValue([installed("manual.jar"), installed("known.jar", "p")]);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
+    await userEvent.click(await screen.findByRole("tab", { name: "已安装 2" }));
+    await userEvent.click(screen.getByRole("button", { name: "检查更新" }));
+    expect(await screen.findByText(/有 Modrinth 来源的模组均为最新版本/)).toBeInTheDocument();
+    expect(screen.queryByText("所有模组都是最新版本")).not.toBeInTheDocument();
+  });
+
+  it("检查失败不表示不兼容或已是最新，重试失败也不会留着上次报告", async () => {
+    listMods.mockResolvedValue([installed("offline.jar", "p")]);
+    checkModUpdates.mockResolvedValueOnce({ updates: [], incompatible: [], failed: ["offline.jar"] })
+      .mockRejectedValueOnce("请求超时");
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
+    await userEvent.click(await screen.findByRole("tab", { name: "已安装 1" }));
+    await userEvent.click(screen.getByRole("button", { name: "检查更新" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("1 个模组检查失败");
+    expect(screen.getByText("检查失败")).toBeInTheDocument();
+    expect(screen.queryByText(/最新版本|不适配/)).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "检查更新" }));
+    expect(await screen.findByText("请求超时")).toBeInTheDocument();
+    expect(screen.queryByText("检查失败")).not.toBeInTheDocument();
+  });
+
+  it("安装期间可以浏览结果，但不能同时检查更新或删除，完成后重新读取依赖", async () => {
+    searchMods.mockResolvedValue({ query: "sodium", hits: HITS });
+    listMods.mockResolvedValue([installed("old.jar", "p")]);
+    let finishInstall!: (paths: string[]) => void;
+    installMod.mockReturnValue(new Promise((resolve) => { finishInstall = resolve; }));
+    let finishDeps!: (result: unknown) => void;
+    modDependencies.mockReturnValueOnce(new Promise((resolve) => { finishDeps = resolve; }))
+      .mockResolvedValueOnce([{ projectId: "p", title: "API", installed: true }]);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
+    await userEvent.type(screen.getByRole("textbox"), "sodium{Enter}");
+    await userEvent.click((await screen.findAllByRole("button", { name: "依赖" }))[0]);
+    await userEvent.click(screen.getAllByRole("button", { name: "安装" })[0]);
+    expect(screen.getByRole("button", { name: "安装" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "搜索" })).toBeEnabled();
+    await userEvent.click(screen.getByRole("tab", { name: "已安装 1" }));
+    expect(screen.getByRole("button", { name: "检查更新" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "删除" })).toBeDisabled();
+    await act(async () => finishInstall(["mods/sodium.jar"]));
+    await act(async () => finishDeps([]));
+    await userEvent.click(screen.getByRole("tab", { name: "搜索" }));
+    await userEvent.click(screen.getAllByRole("button", { name: "依赖" })[0]);
+    expect(await screen.findByText("API · 已装")).toBeInTheDocument();
+    expect(modDependencies).toHaveBeenCalledTimes(2);
+  });
+
+  it("删除时锁定更新操作，删除后丢弃失效报告", async () => {
+    listMods.mockResolvedValueOnce([installed("old.jar", "p")]).mockResolvedValueOnce([]);
+    checkModUpdates.mockResolvedValue({
+      failed: [], incompatible: [],
+      updates: [{
+        fileName: "old.jar", projectId: "p", currentVersion: "1",
+        latestVersion: "2", latestFileName: "new.jar",
+      }],
+    });
+    let finish!: () => void;
+    removeMod.mockReturnValue(new Promise<void>((resolve) => { finish = resolve; }));
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
+    await userEvent.click(await screen.findByRole("tab", { name: "已安装 1" }));
+    await userEvent.click(screen.getByRole("button", { name: "检查更新" }));
+    await userEvent.click(screen.getByRole("button", { name: "删除" }));
+    await userEvent.click(screen.getByRole("button", { name: "确认删除" }));
+    expect(screen.getByRole("button", { name: "更新" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "检查更新" })).toBeDisabled();
+    await act(async () => finish());
+    expect(screen.queryByText("1 可更新")).toBeNull();
+    expect(screen.getByText("还没有安装任何模组。")).toBeInTheDocument();
+  });
+
+  it("已安装列表读取失败时支持重试，不能显示成没有安装", async () => {
+    listMods.mockRejectedValueOnce("读取失败").mockResolvedValueOnce([installed("old.jar")]);
+    render(<ModsTab version="26.3" loader={FABRIC} instance="默认" />);
+    await userEvent.click(screen.getByRole("tab", { name: /已安装/ }));
+    expect(screen.queryByText(/还没有安装/)).not.toBeInTheDocument();
+    await userEvent.click(await screen.findByRole("button", { name: "重试" }));
+    expect(await screen.findByText("old.jar")).toBeInTheDocument();
   });
 });

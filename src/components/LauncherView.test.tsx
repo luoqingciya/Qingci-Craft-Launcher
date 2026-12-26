@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // 附加条款（第 7 条）：见 ADDITIONAL-TERMS.md
 
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import * as api from "../api";
 import type { SettingsView, VersionSummary } from "../api";
 import { LauncherView } from "./LauncherView";
 
@@ -187,6 +188,12 @@ describe("LauncherView", () => {
     expect(props.onSelectVersion).not.toHaveBeenCalled();
     await userEvent.click(screen.getByRole("button", { name: /^启动游戏/ }));
     expect(props.onLaunch).toHaveBeenCalledOnce();
+  });
+
+  it("模组页沿用所选加载器的名称和版本", async () => {
+    renderView({ selected: "1.21.1", loaderKind: "neoforge", loader: "21.1.72" });
+    await userEvent.click(screen.getByRole("tab", { name: "模组" }));
+    expect(screen.getByText(/1.21.1 · NeoForge 21.1.72/)).toBeInTheDocument();
   });
 
   it("运行中时启动禁用、停止可用，状态显示版本号", () => {
@@ -460,5 +467,31 @@ describe("账号恢复中", () => {
 
     expect(screen.getByText("正版账户")).toBeInTheDocument();
     expect(screen.getByText("Steve")).toBeInTheDocument();
+  });
+});
+
+describe("跨页模组操作", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("切回首页不会丢失进行中的更新检查或允许同时启动", async () => {
+    vi.spyOn(api, "listModCategories").mockResolvedValue([]);
+    vi.spyOn(api, "listMods").mockResolvedValue([
+      { fileName: "old.jar", projectId: "p", versionNumber: "1" },
+    ]);
+    let finish!: (result: api.UpdateReport) => void;
+    const check = vi.spyOn(api, "checkModUpdates")
+      .mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    renderView({ selected: "26.3", loader: "0.20.1" });
+    await userEvent.click(screen.getByRole("tab", { name: "模组" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "已安装 1" }));
+    await userEvent.click(screen.getByRole("button", { name: "检查更新" }));
+    await userEvent.click(screen.getByRole("tab", { name: "启动" }));
+    expect(screen.getByRole("button", { name: /^启动游戏/ })).toBeDisabled();
+    await userEvent.click(screen.getByRole("tab", { name: "模组" }));
+    expect(screen.getByRole("button", { name: "检查中…" })).toBeDisabled();
+    expect(check).toHaveBeenCalledOnce();
+    await act(async () => finish({ updates: [], incompatible: [], failed: [] }));
+    await userEvent.click(screen.getByRole("tab", { name: "启动" }));
+    expect(screen.getByRole("button", { name: /^启动游戏/ })).toBeEnabled();
   });
 });
