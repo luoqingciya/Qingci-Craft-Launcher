@@ -19,8 +19,8 @@ pub mod runtime;
 pub mod version;
 
 pub use detect::{
-    JavaInstallation, JavaSource, detect, discover_in, inspect, is_java_home, java_executable,
-    java_executable_name, platform_roots, select,
+    JavaInstallation, JavaRequirement, JavaSource, SelectionError, detect, discover_in, inspect,
+    is_java_home, java_executable, java_executable_name, platform_roots, resolve_java, select,
 };
 pub use install::{InstallError, install_runtime};
 pub use runtime::{

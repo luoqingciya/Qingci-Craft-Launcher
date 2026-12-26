@@ -28,7 +28,7 @@ use qcl_install::{
     ForgeKind, InstallPhase, InstallProgress, VersionInstallOptions, fetch_manifest, fetch_meta,
     install_version, resolve_version,
 };
-use qcl_java::{detect, select};
+use qcl_java::{JavaRequirement, resolve_java};
 use qcl_net::HttpDownloader;
 use qcl_platform::launch_context;
 use qcl_runtime::{LogStream, spawn};
@@ -130,23 +130,8 @@ async fn run(args: Args) -> Result<ExitCode, Box<dyn std::error::Error>> {
     };
 
     // 3. 选 Java。缺失时明确失败，而不是用低版本硬跑（那会抛 UnsupportedClassVersionError）。
-    let required = meta.required_java_major().unwrap_or(8);
-    let installations = detect(&[], Some(&game_dir.join("runtime")));
-    let Some(java) = select(&installations, required) else {
-        return Err(format!(
-            "需要 Java {required}，但本机未找到。已探测到：{}",
-            if installations.is_empty() {
-                "（无）".to_owned()
-            } else {
-                installations
-                    .iter()
-                    .map(|java| format!("{}", java.version))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            }
-        )
-        .into());
-    };
+    let requirement = JavaRequirement::Game(meta.required_java_major().unwrap_or(8));
+    let java = resolve_java(None, Some(&game_dir.join("runtime")), requirement)?;
     println!("Java：{}（{}）", java.version, java.home.display());
 
     // 4. 组装命令。
@@ -287,13 +272,6 @@ async fn install_loader(
     match spec.kind {
         LoaderKindArg::Fabric => {
             let profile = qcl_install::fetch_profile(downloader, &parent.id, &spec.version).await?;
-            if !qcl_install::inherits_from(&profile, &parent.id) {
-                return Err(format!(
-                    "该 Fabric 版本对应的原版是 {}，与所选 {} 不一致",
-                    profile.inherits_from, parent.id
-                )
-                .into());
-            }
             let libraries = qcl_install::resolve_libraries(downloader, &profile).await?;
             let merged = qcl_install::merge(parent, &profile, libraries);
             qcl_install::write_meta(game_dir, &merged)?;
@@ -305,10 +283,8 @@ async fn install_loader(
             } else {
                 ForgeKind::NeoForge
             };
-            // 安装器要求 Java 8+，与游戏本身的 Java 版本无关。
-            let installations = detect(&[], Some(&game_dir.join("runtime")));
-            let java = select(&installations, 8)
-                .ok_or("安装 Forge / NeoForge 需要 Java 8+，但本机未检测到。请先安装 Java。")?;
+            let requirement = JavaRequirement::Installer(parent.required_java_major().unwrap_or(8));
+            let java = resolve_java(None, Some(&game_dir.join("runtime")), requirement)?;
 
             let report = qcl_install::install_forge(
                 downloader,
