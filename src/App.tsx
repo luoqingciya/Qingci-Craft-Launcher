@@ -160,23 +160,36 @@ export default function App() {
     }
   }, [selected, loaderKind, loadLoaders]);
 
+  const activeInstance = settings?.activeInstance;
+  const persistSelection = useCallback(
+    (version: string | null, value: string | null, kind: LoaderKind) => {
+      if (!activeInstance) {
+        return;
+      }
+      void rememberSelection(version, value, kind, activeInstance).catch((cause: unknown) => {
+        setError(String(cause));
+      });
+    },
+    [activeInstance]
+  );
+
   const selectVersion = useCallback(
     async (id: string) => {
       setSelected(id);
       setLoader("");
       // 换版本意味着加载器也要重选，所以这里连同加载器一起清掉。
-      void rememberSelection(id, null);
+      persistSelection(id, null, loaderKind);
       await loadLoaders(id, loaderKind);
     },
-    [loadLoaders, loaderKind]
+    [loadLoaders, loaderKind, persistSelection]
   );
 
   const changeLoader = useCallback(
     (value: string) => {
       setLoader(value);
-      void rememberSelection(selected, value === "" ? null : value, loaderKind);
+      persistSelection(selected, value === "" ? null : value, loaderKind);
     },
-    [selected, loaderKind]
+    [selected, loaderKind, persistSelection]
   );
 
   /** 重新拉一次版本清单（版本选择器里的「重试」）。 */
@@ -230,16 +243,6 @@ export default function App() {
         if (!cancelled) {
           setSettingsError(String(cause));
         }
-      });
-
-    listJava()
-      .then((options) => {
-        if (!cancelled) {
-          setJavaOptions(options);
-        }
-      })
-      .catch(() => {
-        // 探测失败不影响设置页其它项，用户仍可手动填路径。
       });
 
     gameStatus()
@@ -339,6 +342,33 @@ export default function App() {
     }
   }, []);
 
+  // 运行时目录跟随实例。探测较慢时不允许上个目录的结果覆盖新目录。
+  const javaRequest = useRef(0);
+  const refreshJava = useCallback((manual = false) => {
+    const request = ++javaRequest.current;
+    return listJava().then(
+      (options) => {
+        if (request === javaRequest.current) {
+          setJavaOptions(options);
+        }
+      },
+      (cause: unknown) => {
+        if (request === javaRequest.current) {
+          setJavaOptions([]);
+          if (manual) {
+            setSettingsError(String(cause));
+          }
+        }
+      }
+    );
+  }, []);
+
+  useEffect(() => {
+    if (settings?.gameDir) {
+      void refreshJava();
+    }
+  }, [refreshJava, settings?.gameDir]);
+
   // 传下去的必须是稳定引用：内联箭头每次渲染都换身份，会让 LauncherView 里
   // 「回启动页就刷新」的 effect 每渲染一次都跑一遍（白白扫一次 mods 目录）。
   const refreshModCountNow = useCallback(() => {
@@ -348,8 +378,7 @@ export default function App() {
   /**
    * 切换/新建/删除实例后的统一收尾。
    *
-   * 不能只 setSettings：版本清单来自游戏目录，换了实例就是另一份清单；
-   * 选择也要跟着换成该实例记下的那个，否则界面上会显示上一实例的版本。
+   * 游戏版本和加载器的选择随实例变化，远端版本清单由所有实例共用。
    */
   const adoptInstance = useCallback(
     async (apply: () => Promise<SettingsView>) => {
@@ -370,27 +399,24 @@ export default function App() {
         if (view.selectedVersion) {
           void loadLoaders(view.selectedVersion, kind);
         } else {
+          loaderRequest.current++;
+          setLoaderBusy(false);
+          setLoaderError(null);
           setLoaders([]);
         }
         // `mods/` 每个实例各一份：不重数就会显示上一个实例的数字。
         void refreshModCount();
 
-        // **不要 await 版本清单**：它是网络请求，官方源不通时能挂很久，
-        // 而「保存中」的转圈就挂在这句上——用户看到的是「创建实例卡住」。
-        // 实例本身已经建好了，清单晚一点到就行。
-        setState({ status: "loading" });
-        void listVersions()
-          .then((versions) => setState({ status: "ready", versions }))
-          .catch((cause: unknown) =>
-            setState({ status: "failed", message: String(cause) })
-          );
+        if (state.status === "failed") {
+          reloadVersions();
+        }
       } catch (cause: unknown) {
         setSettingsError(String(cause));
       } finally {
         setSavingSettings(false);
       }
     },
-    [loadLoaders, refreshModCount]
+    [loadLoaders, refreshModCount, reloadVersions, state.status]
   );
 
   const switchInstanceByName = useCallback(
@@ -416,7 +442,19 @@ export default function App() {
 
   const deleteInstanceByName = useCallback(
     (name: string, deleteFiles: boolean) => {
-      void adoptInstance(() => deleteInstance(name, deleteFiles));
+      void adoptInstance(async () => {
+        try {
+          return await deleteInstance(name, deleteFiles);
+        } catch (cause: unknown) {
+          // 后端先保存配置再清理文件。清理失败时仍须切到剩余实例，避免误操作。
+          const current = deleteFiles ? await getSettings().catch(() => null) : null;
+          if (!current || current.instances.some((item) => item.name === name)) {
+            throw cause;
+          }
+          setSettingsError(String(cause));
+          return current;
+        }
+      });
     },
     [adoptInstance]
   );
@@ -436,15 +474,6 @@ export default function App() {
     }
   }, []);
 
-  const refreshJava = useCallback(async () => {
-    try {
-      setJavaOptions(await listJava());
-    } catch (cause: unknown) {
-      setSettingsError(String(cause));
-    }
-  }, []);
-
-  // 选择版本时重新拉取加载器列表，并清掉「可启动版本」——
   const install = useCallback(async () => {
     if (!selected) {
       return;
@@ -462,17 +491,17 @@ export default function App() {
     } catch (cause: unknown) {
       const text = String(cause);
       setError(text);
-      // 上游 4xx 拒绝了这个加载器版本号 = 它不属于当前种类（切种类时点到了旧列表）。
+      // 只对加载器版本请求明确被拒的情况解锁，超时、限流和依赖失败保留选择。
       // 清掉选择让「加载器」那行解锁，用户能重选；网络错误不动，重试即可。
       if (selected && isLoaderVersionRejected(text)) {
         setLoader("");
-        void rememberSelection(selected, null, loaderKind);
+        persistSelection(selected, null, loaderKind);
       }
     } finally {
       setBusy(false);
       setProgress(null);
     }
-  }, [selected, loader, loaderKind, showMessage]);
+  }, [selected, loader, loaderKind, showMessage, persistSelection]);
 
   const launch = useCallback(async () => {
     if (!selected) {
@@ -490,7 +519,7 @@ export default function App() {
     // 先把上一次的进度清掉，结束时无论成败都清——否则那个「100%」的浮层会一直挂着。
     setProgress(null);
     try {
-      await launchGame(selected, loader === "" ? null : loader);
+      await launchGame(selected, loader === "" ? null : loader, loaderKind);
       setStatus({ running: true, version: selected });
     } catch (cause: unknown) {
       setError(String(cause));
@@ -498,7 +527,7 @@ export default function App() {
       setBusy(false);
       setProgress(null);
     }
-  }, [selected, loader, showMessage]);
+  }, [selected, loader, loaderKind, showMessage]);
 
   const stop = useCallback(async () => {
     setError(null);
@@ -516,13 +545,11 @@ export default function App() {
       loaders={loaders}
       loaderKind={loaderKind}
       onLoaderKindChange={(kind) => {
+        // 先浏览构建，选好具体版本后再一次性保存版本号和种类。
         setLoaderKind(kind);
         setLoader("");
         if (selected) {
           void loadLoaders(selected, kind);
-          // 种类要立刻落盘：只改界面状态的话，切走实例或重启就丢了，
-          // 下次安装又会拿 Forge 的版本号去问 Fabric。
-          void rememberSelection(selected, null, kind);
         }
       }}
       loader={loader}
@@ -563,7 +590,7 @@ export default function App() {
       onStop={() => void stop()}
       onClearLogs={() => setLogs([])}
       onSaveSettings={(input) => void saveSettingsInput(input)}
-      onRefreshJava={() => void refreshJava()}
+      onRefreshJava={() => void refreshJava(true)}
       onSwitchInstance={switchInstanceByName}
       modCount={modCount}
       onOpenGameDir={() => void openGameDir()}

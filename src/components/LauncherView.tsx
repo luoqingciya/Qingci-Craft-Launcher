@@ -197,8 +197,10 @@ export function LauncherView({
   const [picker, setPicker] = useState<"version" | "loader-kind" | "loader" | null>(null);
 
   const ready = versions.status === "ready";
-  const canAct = ready && selected !== null && !busy;
+  // 清单供选版本和显示发布日期使用。已选实例可以直接让后端从本地读取版本文件。
   const running = status.running;
+  const instanceLocked = busy || running;
+  const selectionLocked = instanceLocked || savingSettings || !settings;
   const playerName = settings?.playerName ?? "Player";
 
   const selectedVersion = useMemo(
@@ -227,12 +229,11 @@ export function LauncherView({
         id: "",
         label: "无（原版）",
         meta: "不加载任何加载器",
-        badge: loader === null ? "当前" : undefined,
       },
       ...KIND_OPTIONS.map((option) => ({
         id: option.id,
         label: option.label,
-        meta: option.id === loaderKind ? "当前加载器" : "切换加载器类型",
+        meta: loader && option.id === loaderKind ? "当前加载器" : "选择加载器版本",
       })),
     ],
     [loader, loaderKind]
@@ -333,7 +334,7 @@ export function LauncherView({
               hasLoader={Boolean(loader)}
               busy={busy}
               status={status}
-              canAct={canAct}
+              selectionLocked={selectionLocked}
               onPickVersion={() => setPicker("version")}
               onPickLoader={() => setPicker("loader-kind")}
               onLaunch={onLaunch}
@@ -345,6 +346,20 @@ export function LauncherView({
           </div>
 
           <div className="flex min-w-0 flex-1 flex-col bg-gradient-to-br from-[var(--color-canvas-from)] to-[var(--color-canvas-to)] p-4">
+            {selected && versions.status === "failed" && (
+              <div className="mx-4 mb-2 flex items-center gap-3 text-[12px]">
+                <p role="alert" className="min-w-0 flex-1 truncate text-[var(--color-text-secondary)]" title={versions.message}>
+                  版本清单读取失败：{versions.message}
+                </p>
+                <button
+                  type="button"
+                  onClick={onRetryVersions}
+                  className="shrink-0 rounded-md px-2 py-1 text-[var(--color-accent-text)] hover:bg-[var(--color-accent-soft)]"
+                >
+                  重试
+                </button>
+              </div>
+            )}
             {crash && <CrashCard summary={crash} onDismiss={onDismissCrash} />}
             <LogPanel logs={logs} onClear={onClearLogs} />
           </div>
@@ -370,6 +385,7 @@ export function LauncherView({
                   settings={settings}
                   javaOptions={javaOptions}
                   saving={savingSettings}
+                  instanceLocked={instanceLocked}
                   error={settingsError}
                   onSave={onSaveSettings}
                   onRefreshJava={onRefreshJava}
@@ -425,7 +441,7 @@ export function LauncherView({
           title="选择加载器类型"
           placeholder="搜索 Fabric / Forge / NeoForge"
           items={kindItems}
-          selectedId={loader === null ? "" : loaderKind}
+          selectedId={loader ? loaderKind : ""}
           emptyHint="没有匹配的加载器"
           onPick={(value) => {
             if (value === "") {

@@ -28,7 +28,7 @@ export function LaunchPanel({
   hasLoader,
   busy,
   status,
-  canAct,
+  selectionLocked,
   onPickVersion,
   onPickLoader,
   onLaunch,
@@ -61,7 +61,7 @@ export function LaunchPanel({
   hasLoader: boolean;
   busy: boolean;
   status: GameStatus;
-  canAct: boolean;
+  selectionLocked: boolean;
   onPickVersion: () => void;
   onPickLoader: () => void;
   onLaunch: () => void;
@@ -91,7 +91,7 @@ export function LaunchPanel({
 
   function submitInstance() {
     const name = newInstanceName.trim();
-    if (!name) {
+    if (!name || selectionLocked) {
       return;
     }
     onCreateInstance(name);
@@ -170,6 +170,7 @@ export function LaunchPanel({
               <input
                 autoFocus
                 value={newInstanceName}
+                disabled={selectionLocked}
                 onChange={(event) => setNewInstanceName(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key === "Enter") {
@@ -186,7 +187,7 @@ export function LaunchPanel({
               <button
                 type="button"
                 onClick={submitInstance}
-                disabled={!newInstanceName.trim()}
+                disabled={selectionLocked || !newInstanceName.trim()}
                 className="rounded-lg px-2 py-1.5 text-[13px] text-[var(--color-accent-text)] transition-colors hover:bg-[var(--color-surface-hover)] disabled:opacity-50"
               >
                 创建
@@ -199,7 +200,7 @@ export function LaunchPanel({
                   <select
                     value={activeInstance}
                     onChange={(event) => onSwitchInstance(event.target.value)}
-                    disabled={running}
+                    disabled={selectionLocked}
                     aria-label="切换实例"
                     className="max-w-[150px] appearance-none rounded-lg bg-[var(--color-surface)] py-1.5 pl-2.5 pr-7 text-[13px] text-[var(--color-text-primary)] ring-1 ring-inset ring-[var(--color-border-subtle)] transition-colors hover:ring-[var(--color-border-strong)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] disabled:opacity-60"
                   >
@@ -219,7 +220,7 @@ export function LaunchPanel({
               <button
                 type="button"
                 onClick={() => setCreatingInstance(true)}
-                disabled={running}
+                disabled={selectionLocked}
                 aria-label="新建实例"
                 title="新建实例"
                 className="rounded-lg px-1.5 py-1 text-[15px] leading-none text-[var(--color-text-muted)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-accent-text)] disabled:opacity-60"
@@ -232,8 +233,8 @@ export function LaunchPanel({
         <button
           type="button"
           onClick={versionLocked ? undefined : onPickVersion}
-          disabled={running}
-          aria-disabled={versionLocked}
+          disabled={selectionLocked}
+          aria-disabled={selectionLocked || versionLocked}
           aria-label={versionLocked ? "版本已固定" : "更换版本"}
           title={versionLocked ? LOCK_HINT : undefined}
           className={`flex w-full items-center gap-3 px-4 py-3 text-left disabled:opacity-60 ${
@@ -266,8 +267,8 @@ export function LaunchPanel({
         <button
           type="button"
           onClick={loaderLocked ? undefined : onPickLoader}
-          disabled={running || !selected}
-          aria-disabled={loaderLocked}
+          disabled={selectionLocked || !selected}
+          aria-disabled={selectionLocked || !selected || loaderLocked}
           aria-label={loaderLocked ? "加载器已固定" : "更换加载器"}
           title={loaderLocked ? LOCK_HINT : undefined}
           className={`flex w-full items-center gap-3 px-4 py-3 text-left disabled:opacity-60 ${
@@ -324,9 +325,9 @@ export function LaunchPanel({
         <button
           type="button"
           onClick={selected ? onLaunch : onPickVersion}
-          disabled={selected ? !canAct || running : false}
+          disabled={selectionLocked}
           title={
-            running ? "游戏正在运行" : busy ? "正在处理，请稍候" : selected ? undefined : "先选择一个版本"
+            running ? "游戏正在运行" : selectionLocked ? "正在处理，请稍候" : selected ? undefined : "先选择一个版本"
           }
           className="flex h-16 flex-col items-center justify-center gap-0.5 rounded-xl bg-[var(--color-accent)] text-white shadow-[0_10px_24px_-10px_var(--color-accent-shadow)] transition-all hover:bg-[var(--color-accent-strong)] hover:shadow-[0_14px_28px_-12px_var(--color-accent-shadow)] active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface)] disabled:bg-[var(--color-surface-raised)] disabled:text-[var(--color-text-muted)] disabled:shadow-none disabled:ring-1 disabled:ring-inset disabled:ring-[var(--color-border-subtle)]"
         >
@@ -346,7 +347,7 @@ export function LaunchPanel({
           <button
             type="button"
             onClick={onInstall}
-            disabled={!canAct || running}
+            disabled={selectionLocked || !selected}
             className="h-10 flex-1 rounded-xl text-[13px] text-[var(--color-text-secondary)] ring-1 ring-inset ring-[var(--color-border-strong)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] disabled:opacity-40"
           >
             {busy ? "处理中…" : "安装 / 检查文件"}

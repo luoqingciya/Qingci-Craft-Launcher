@@ -169,6 +169,26 @@ describe("LauncherView", () => {
     expect(screen.getAllByText("26.3").length).toBeGreaterThanOrEqual(2);
   });
 
+  it("已选实例不必等在线版本清单加载完成就能启动", async () => {
+    const { onLaunch } = renderView({ selected: "26.3", versions: { status: "loading" } });
+    await userEvent.click(screen.getByRole("button", { name: /^启动游戏/ }));
+    expect(onLaunch).toHaveBeenCalledOnce();
+  });
+
+  it("版本已锁定时清单失败仍能启动和重试，无需重新选择版本", async () => {
+    const props = renderView({
+      selected: "26.3",
+      versions: { status: "failed", message: "网络超时" },
+      onRetryVersions: vi.fn(),
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("版本清单读取失败：网络超时");
+    await userEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(props.onRetryVersions).toHaveBeenCalledOnce();
+    expect(props.onSelectVersion).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: /^启动游戏/ }));
+    expect(props.onLaunch).toHaveBeenCalledOnce();
+  });
+
   it("运行中时启动禁用、停止可用，状态显示版本号", () => {
     renderView({ selected: "26.3", status: { running: true, version: "26.3" } });
 
@@ -198,6 +218,14 @@ describe("LauncherView", () => {
 
     await userEvent.click(versions.getByText("0.20.1"));
     expect(props.onLoaderChange).toHaveBeenCalledWith("0.20.1");
+  });
+
+  it("未选加载器时「已选」显示在原版旁，不误标上次浏览的加载器", async () => {
+    renderView({ selected: "26.3", loaderKind: "forge", loader: "" });
+    await userEvent.click(screen.getByRole("button", { name: "更换加载器" }));
+    const picker = within(screen.getByRole("dialog"));
+    expect(picker.getByRole("button", { name: /无（原版）/ })).toHaveTextContent("已选");
+    expect(picker.queryByText("当前加载器")).toBeNull();
   });
 
   it("选「无（原版）」时清空加载器", async () => {
@@ -329,6 +357,24 @@ describe("实例切换器", () => {
       loaderKind: null,
     },
   ];
+
+  it.each(["busy", "savingSettings"] as const)("%s 时锁定实例、加载器和版本操作", async (field) => {
+    renderView({ settings: { ...SETTINGS, instances: TWO }, selected: "26.3", [field]: true });
+    expect(screen.getByLabelText("切换实例")).toBeDisabled();
+    expect(screen.getByLabelText("新建实例")).toBeDisabled();
+    expect(screen.getByLabelText("更换加载器")).toBeDisabled();
+    expect(screen.getByRole("button", { name: /^启动游戏/ })).toBeDisabled();
+    await userEvent.click(screen.getByRole("tab", { name: "设置" }));
+    expect(screen.getByRole("button", { name: "新建" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "更改…" })).toBeDisabled();
+    expect(screen.getByLabelText("下载源")).toBeEnabled();
+  });
+
+  it("没有选版本时，保存中也不能打开版本选择器", () => {
+    renderView({ savingSettings: true });
+    expect(screen.getByLabelText("更换版本")).toBeDisabled();
+    expect(screen.getByRole("button", { name: /^选择版本/ })).toBeDisabled();
+  });
 
   it("只有一个实例时不占地方", () => {
     // 只有一个实例时切换器没有任何可选项，多一行只是噪音。

@@ -74,6 +74,8 @@ export interface InstanceView {
   gameDir: string;
   /** 是否跟随安装位置（默认目录）。 */
   isDefaultDir: boolean;
+  /** 由后端确认目录归属后才开放递归删除。 */
+  canDeleteFiles?: boolean;
   /** 是否为当前实例。 */
   active: boolean;
   /** 该实例上次选择的版本。 */
@@ -250,8 +252,8 @@ export function listLoaders(
  *  与安装时保持一致：后端据此推导目标版本（原版或合并后的加载器版本），
  * 不再依赖界面上的临时状态。
  */
-export function launchGame(version: string, loader: string | null): Promise<void> {
-  return invoke<void>("launch_game", { version, loader });
+export function launchGame(version: string, loader: string | null, loaderKind: LoaderKind): Promise<void> {
+  return invoke<void>("launch_game", { version, loader, loaderKind });
 }
 
 /** 请求停止游戏。 */
@@ -412,9 +414,10 @@ export function removeMod(filename: string): Promise<void> {
 export function rememberSelection(
   version: string | null,
   loader: string | null,
-  loaderKind: LoaderKind = "fabric"
+  loaderKind: LoaderKind,
+  instance: string
 ): Promise<void> {
-  return invoke<void>("remember_selection", { version, loader, loaderKind });
+  return invoke<void>("remember_selection", { version, loader, loaderKind, instance });
 }
 
 /** 一个可更新的模组。 */

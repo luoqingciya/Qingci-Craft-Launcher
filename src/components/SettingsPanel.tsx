@@ -7,7 +7,7 @@ import { ExternalLink } from "./ExternalLink";
 
 /** 表单草稿。内存用字符串保存，才能表示「留空 = 官方默认」。 */
 interface Draft {
-  gameDir: string;
+  gameDir: string | null;
   playerName: string;
   memory: string;
   javaPath: string;
@@ -26,9 +26,17 @@ const MEMORY_STEP = 256;
 /** 取消「跟随官方默认」时滑块的起点。2 GB 是绝大多数版本的合理下限。 */
 const MEMORY_FALLBACK = 2048;
 
+// gameDir 是本次运行生效的目录，可能是临时回退路径。编辑时只读实例保存的配置。
+function configuredDir(settings: SettingsView): string | null {
+  if (!settings.isCustom) {
+    return null;
+  }
+  return settings.instances.find((item) => item.active)?.gameDir ?? settings.gameDir;
+}
+
 function toDraft(settings: SettingsView): Draft {
   return {
-    gameDir: settings.gameDir,
+    gameDir: configuredDir(settings),
     playerName: settings.playerName,
     memory: settings.memoryMb === null ? "" : String(settings.memoryMb),
     javaPath: settings.javaPath ?? "",
@@ -47,6 +55,7 @@ export function SettingsPanel({
   settings,
   javaOptions,
   saving,
+  instanceLocked = false,
   error,
   onSave,
   onRefreshJava,
@@ -59,6 +68,7 @@ export function SettingsPanel({
   settings: SettingsView;
   javaOptions: JavaOption[];
   saving: boolean;
+  instanceLocked?: boolean;
   error: string | null;
   onSave: (input: SettingsInput) => void;
   onRefreshJava: () => void;
@@ -91,7 +101,7 @@ export function SettingsPanel({
   }
 
   const dirty =
-    draft.gameDir !== settings.gameDir ||
+    draft.gameDir !== configuredDir(settings) ||
     draft.playerName !== settings.playerName ||
     draft.memory !== (settings.memoryMb === null ? "" : String(settings.memoryMb)) ||
     draft.javaPath !== (settings.javaPath ?? "") ||
@@ -129,7 +139,7 @@ export function SettingsPanel({
     }
 
     onSave({
-      gameDir: draft.gameDir.trim() === "" ? null : draft.gameDir.trim(),
+      gameDir: draft.gameDir?.trim() || null,
       playerName: draft.playerName.trim(),
       memoryMb,
       javaPath: draft.javaPath.trim() === "" ? null : draft.javaPath.trim(),
@@ -146,13 +156,15 @@ export function SettingsPanel({
   }
 
   async function pickJava() {
-    const picked = await open({
-      multiple: false,
-      title: "选择 java 可执行文件",
-      filters: [{ name: "Java", extensions: ["exe"] }],
-    });
-    if (typeof picked === "string") {
-      setDraft((current) => ({ ...current, javaPath: picked }));
+    try {
+      // Linux / macOS 的 bin/java 没有扩展名，不能只显示 .exe。
+      const picked = await open({ multiple: false, title: "选择 Java 可执行文件" });
+      if (typeof picked === "string") {
+        setLocalError(null);
+        setDraft((current) => ({ ...current, javaPath: picked }));
+      }
+    } catch (reason) {
+      setLocalError(`无法选择 Java 文件：${String(reason)}`);
     }
   }
 
@@ -191,9 +203,12 @@ export function SettingsPanel({
       )}
 
       <div className="grid grid-cols-1 gap-x-4 gap-y-3 text-[13px] lg:grid-cols-2">
-        <GroupHeading title="实例" hint="每个实例是一套独立的游戏目录" />
+        <GroupHeading
+          title="实例"
+          hint={instanceLocked ? "实例正在使用中，暂时无法更改实例或游戏目录" : "每个实例是一套独立的游戏目录"}
+        />
         {/* 实例 */}
-        <div className="lg:col-span-2">
+        <fieldset disabled={instanceLocked || saving} className="min-w-0 lg:col-span-2">
           {/* 用发丝环代替 border：外面已经有一层卡片，再套一层粗边框是重复的视觉分隔。 */}
           <ul className="divide-y divide-[var(--color-border-subtle)] rounded-lg bg-[var(--color-surface)] ring-1 ring-inset ring-[var(--color-border-subtle)]">
             {settings.instances.map((instance) => (
@@ -233,6 +248,11 @@ export function SettingsPanel({
                       <span className="mt-0.5 block truncate font-mono text-[11px] text-[var(--color-text-muted)]">
                         {instance.gameDir}
                       </span>
+                      {!instance.canDeleteFiles && (
+                        <span className="mt-1 block text-[11px]">
+                          仅允许删除启动器创建的独立目录，此处将保留全部文件。
+                        </span>
+                      )}
                     </span>
                     <button
                       type="button"
@@ -246,18 +266,20 @@ export function SettingsPanel({
                     >
                       仅移除
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onDeleteInstance(instance.name, true);
-                        setConfirmingDelete(null);
-                      }}
-                      disabled={saving}
-                      title="从列表移除，并删除上面这个文件夹（含存档、模组，不可恢复）"
-                      className="shrink-0 rounded px-2 py-1 text-[12px] font-medium text-[var(--color-danger)] hover:bg-[var(--color-danger)]/10 disabled:opacity-40"
-                    >
-                      连文件夹删除
-                    </button>
+                    {instance.canDeleteFiles && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onDeleteInstance(instance.name, true);
+                          setConfirmingDelete(null);
+                        }}
+                        disabled={saving}
+                        title="从列表移除，并删除上面这个文件夹（含存档、模组，不可恢复）"
+                        className="shrink-0 rounded px-2 py-1 text-[12px] font-medium text-[var(--color-danger)] hover:bg-[var(--color-danger)]/10 disabled:opacity-40"
+                      >
+                        连文件夹删除
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => setConfirmingDelete(null)}
@@ -306,7 +328,7 @@ export function SettingsPanel({
                       title={
                         settings.instances.length <= 1
                           ? "至少要保留一个实例"
-                          : "移除前会让你选「仅移除」还是「连文件夹删除」"
+                          : instance.canDeleteFiles ? "选择是否同时删除文件夹" : "仅从列表移除，保留全部文件"
                       }
                       className="shrink-0 rounded px-2 py-1 text-[12px] text-[var(--color-danger)] hover:bg-[var(--color-danger)]/10 disabled:opacity-30"
                     >
@@ -343,14 +365,14 @@ export function SettingsPanel({
             新建的实例默认落在 <span className="font-mono">instances/&lt;名字&gt;</span>，
             创建后可以在下面改目录。
           </p>
-        </div>
+        </fieldset>
 
         <GroupHeading title="存储位置" hint="版本、模组、存档都在这里" />
         {/* 游戏目录 */}
-        <div className="lg:col-span-2">
-          <label className="flex items-center gap-2 text-[var(--color-text-secondary)]">
+        <fieldset disabled={instanceLocked || saving} className="min-w-0 lg:col-span-2">
+          <label htmlFor="game-dir" className="flex items-center gap-2 text-[var(--color-text-secondary)]">
             游戏目录
-            {settings.isCustom && (
+            {draft.gameDir && (
               <span className="rounded bg-[var(--color-accent-soft)] px-1.5 py-0.5 text-[11px] text-[var(--color-accent-text)]">
                 自定义
               </span>
@@ -358,7 +380,8 @@ export function SettingsPanel({
           </label>
           <div className="mt-1 flex gap-2">
             <input
-              value={draft.gameDir}
+              id="game-dir"
+              value={draft.gameDir ?? settings.defaultGameDir}
               onChange={(event) => setDraft((c) => ({ ...c, gameDir: event.target.value }))}
               spellCheck={false}
               className="min-w-0 flex-1 rounded border border-[var(--color-border-subtle)] bg-[var(--color-surface)] px-2.5 py-2 font-mono text-[13px]"
@@ -372,13 +395,13 @@ export function SettingsPanel({
             </button>
             <button
               type="button"
-              onClick={() => setDraft((c) => ({ ...c, gameDir: settings.defaultGameDir }))}
+              onClick={() => setDraft((c) => ({ ...c, gameDir: null }))}
               className="shrink-0 rounded border border-[var(--color-border-subtle)] px-3 py-1.5 hover:bg-[var(--color-accent-soft)]"
             >
               恢复默认
             </button>
           </div>
-        </div>
+        </fieldset>
 
         <GroupHeading title="账户与内存" hint="离线账户名与 JVM 堆上限" />
         {/* 玩家名 */}
@@ -492,7 +515,7 @@ export function SettingsPanel({
           )}
         </div>
 
-        <GroupHeading title="Java" hint="留空则按版本要求自动挑选" />
+        <GroupHeading title="Java" hint="用于启动游戏和安装 Forge / NeoForge" />
         {/* Java */}
         <div className="lg:col-span-2">
           <label htmlFor="java" className="text-[var(--color-text-secondary)]">
@@ -506,6 +529,9 @@ export function SettingsPanel({
               className="min-w-0 flex-1 rounded border border-[var(--color-border-subtle)] bg-[var(--color-surface)] px-2.5 py-2 text-[13px]"
             >
               <option value="">自动选择（按版本要求）</option>
+              {draft.javaPath && !javaOptions.some((option) => option.path === draft.javaPath) && (
+                <option value={draft.javaPath}>手动指定 — {draft.javaPath}</option>
+              )}
               {javaOptions.map((option) => (
                 <option key={option.path} value={option.path}>
                   {option.version}（{option.source}）— {option.path}
@@ -521,6 +547,7 @@ export function SettingsPanel({
             </button>
             <button
               type="button"
+              aria-label="浏览 Java 可执行文件"
               onClick={() => void pickJava()}
               className="shrink-0 rounded border border-[var(--color-border-subtle)] px-3 py-1.5 hover:bg-[var(--color-accent-soft)]"
             >
