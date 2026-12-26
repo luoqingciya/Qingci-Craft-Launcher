@@ -14,8 +14,7 @@ A cross-platform, lightweight Minecraft: Java Edition launcher built with **Taur
 > Status: **it installs, launches, manages mods and updates itself.** The full path for vanilla
 > versions (26.3, plus older releases such as 1.7.10 with the legacy asset layout) works end to end:
 > fetch manifest → download ~598 MB → pick Java → assemble command → launch → stream logs → stop.
-> Fabric, Forge and NeoForge are selectable per version (Forge installs through our own
-> processor pipeline rather than the official installer); the mods tab supports search, install
+> Each version can use Fabric, Forge or NeoForge. The mods tab supports search, install
 > (required dependencies pulled in automatically), removal and update checks. Installed projects
 > are marked, the dependencies to be pulled in are visible before installing, and update checks
 > also report mods with no build for the current version. The log panel filters by level, searches,
@@ -29,12 +28,12 @@ A cross-platform, lightweight Minecraft: Java Edition launcher built with **Taur
 
 | Capability | Status | Notes |
 |---|---|---|
-| Version manifest | ✅ | Derived from Mojang's official `version.json`; no hardcoded version list |
-| Install & verify | ✅ | Version files, libraries, assets, natives; SHA-1 verified per file |
+| Version manifest | ✅ | Lists available versions from Mojang's `version_manifest_v2.json` |
+| Install & verify | ✅ | Checks the game client, libraries, assets and natives against their manifest SHA-1 digests |
 | Java selection | ✅ | Picks by version requirement; manual override is validated, not trusted blindly |
 | Launch & logs | ✅ | Streams stdout/stderr live; "Stop" really terminates the process |
 | Settings | ✅ | Game directory, offline player name, max heap, Java runtime, download source |
-| Loaders | ✅ | Fabric / Forge / NeoForge; Forge installs through our own processor pipeline instead of the official installer. Forge 1.16.5, 1.20.1 and NeoForge 21.1.72 verified into the main menu |
+| Loaders | ✅ | Choose Fabric, Forge or NeoForge. Forge 1.16.5, 1.20.1 and NeoForge 21.1.72 verified into the main menu |
 | Mod management | ✅ | Modrinth search / install / remove / update check; required dependencies installed automatically and previewable before install |
 | Mod status | ✅ | Installed projects are marked; update checks also report mods incompatible with the current version |
 | Chinese names & filters | ✅ | Name database fetched from a registry and cached at startup; Chinese keyword aliases; 19 localised categories |
@@ -128,20 +127,43 @@ over 70 MB. Pick the deb if size matters, the AppImage if you want "download and
 
 Sizes are measured from the current release and drift a little between versions.
 
-**The download source is switchable**: Settings offers Mojang's official endpoints (default) or the
-[BMCLAPI](https://bmclapidoc.bangbang93.com/) mirror. A failing mirror — or a file that fails
-verification — **falls back to official automatically**; it is a faster path, not a single point of
-failure. When the mirror is in use the UI credits it, which BMCLAPI's terms also require.
+### Choosing a download source
+
+If you're unsure, leave **Settings → Downloads** on **Automatic**. A mirror is another place to
+download the same files. [BMCLAPI](https://bmclapidoc.bangbang93.com/) is a third-party mirror for
+some game and loader files. Microsoft sign-in, Modrinth and launcher updates use separate services.
+
+| Download source | When to choose it | Request order |
+|---|---|---|
+| Automatic (default) | Everyday use | Try the original source first, then BMCLAPI on failure |
+| Official only | You want to avoid automatic use of a third-party mirror | Use the original URL without adding a BMCLAPI fallback |
+| Prefer BMCLAPI | The original source often times out | Try BMCLAPI where available, then the original source on failure |
+
+When a fallback is available, the launcher waits up to 5 seconds for response headers from
+the first source. The first attempt to read a text manifest has an 8-second total limit.
+Large files can take longer. A request or content check failure also triggers a switch.
+After a successful switch, it prefers the working source for that resource group for 60 seconds.
+The progress panel shows the successful entry points. Redirects may lead to a different CDN.
+Downloads already in progress keep their original settings.
+
+**Test download sources** reads the version manifest from both services in parallel, even
+in Official only mode. The test waits up to 8 seconds in total and leaves your settings
+unchanged. A fast manifest response may still come with slow large-file downloads. See the [security policy](SECURITY.en.md) for details on verification.
+
+### Game directories and instances
 
 The default game directory is **`game/` inside the install directory** (portable layout:
 copy the whole folder and your worlds move with it). If that location is not writable,
 the launcher falls back to the app data directory and explains why in the UI.
 
-**Multiple game directories ("instances") are supported.** Settings can create, rename and remove
-them; each has its own directory and its own version selection — vanilla in one, a modpack in another,
-switching does not disturb the other. Once there is more than one, the launch panel grows a switcher.
-New instances land in `instances/<name>` by default, or you can point them anywhere.
-**Removing an instance only drops the record — files on disk are never deleted.**
+Each instance has its own game directory and version selection. The launcher creates new
+instances under `instances/<name>` by default and picks a new name if the directory exists.
+In Settings, you can rename or remove an instance and choose a directory that does not overlap
+with another instance.
+
+**Remove only** keeps your worlds and mods. Deleting the folder as well requires a separate
+launcher-created directory with a `.qcl-instance` marker that passes the directory checks.
+For older instances without the marker, only removal from the list is available.
 
 **The installed build and the portable build keep separate settings.** The installed one uses
 `%APPDATA%\cn.luoqingciya.qcl\`; the portable one writes `settings.json` next to the exe. They share
@@ -175,18 +197,34 @@ Once a game version is selected, pick a loader in the same dialog: **Fabric / Fo
 nothing is hardcoded.
 
 - **Fabric** only needs a profile merge, so installing takes a second.
-- **Forge / NeoForge** actually run the install steps (splitting the vanilla jar, merging mappings,
-  applying binary patches) — 20–60 seconds, with a "installing loader 3/6" step indicator.
-  Every step runs locally; the one that may need the network (Mojang mappings) goes through the
-  configured download source, **never to Mojang's own hosts**.
-- Installing a loader needs a **Java 8+** runtime (independent of the Java the game itself requires);
-  the launcher picks one automatically.
+- **Forge / NeoForge** installation downloads dependencies and any required Mojang mappings
+  using your source settings, then processes the vanilla JAR locally. Older Forge versions
+  (typically 1.12.2 and earlier) use the official installer, which makes its own network requests.
+- A manual Java selection applies to both Forge / NeoForge installation and game launch.
+  An invalid path or an outdated runtime produces an error. Automatic selection prefers the
+  game's Java version. The installer can fall back to Java 8 or later, while game launch
+  enforces the release's minimum Java version.
 - Each "game version + loader version" pair gets its own version directory, so installing another
   loader version never overwrites an existing one.
 
 > Installing a loader is not the same as the game running: Forge / NeoForge are stricter about the
 > Java version than vanilla. Forge on 1.20.1, for example, cannot run on Java 26 (its ASM is too old)
 > and needs the Java that version targets.
+
+### Mod updates and crash diagnostics
+
+Under **Mods → Installed → Check for updates**, the launcher distinguishes available updates,
+incompatible mods and failed checks. It lists manually added files without a recorded source
+separately. Installation reuses verified dependencies that match the game and loader. If an
+installed dependency is missing from the compatible builds, check for an update to that
+dependency before installing a second copy.
+
+The launcher processes dependencies before replacing the main mod. Dependencies already installed
+remain in place if a later step fails. If a manually added file has the same name and different
+contents, the launcher keeps it and reports the conflict.
+
+The launch log groups recent output by instance and run. Crash summaries use only the current
+run's output and newly written reports.
 
 ## Development
 
@@ -234,7 +272,7 @@ Release and auto-update setup, key management and troubleshooting:
 
 This is an unofficial launcher, not affiliated with Mojang Studios or Microsoft.
 "Minecraft" is a trademark of Mojang Studios. This project does not distribute any game
-files, libraries or assets — everything is fetched at runtime from official public endpoints.
+files, libraries or assets. The launcher downloads them at runtime according to your source settings.
 It does not and will not provide any way to bypass authentication.
 
 ## License
