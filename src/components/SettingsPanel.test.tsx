@@ -4,10 +4,17 @@
 
 import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { open } from "@tauri-apps/plugin-dialog";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { JavaOption, SettingsView } from "../api";
 import { InstallProgressBar, SettingsPanel } from "./SettingsPanel";
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
+
+beforeEach(() => {
+  vi.mocked(open).mockReset();
+});
 
 function settings(overrides: Partial<SettingsView> = {}): SettingsView {
   return {
@@ -80,7 +87,7 @@ describe("SettingsPanel", () => {
     await userEvent.click(saveButton);
 
     expect(onSave).toHaveBeenCalledWith({
-      gameDir: "C:\\games\\qcl",
+      gameDir: null,
       playerName: "清辞",
       memoryMb: null,
       javaPath: null,
@@ -170,6 +177,30 @@ describe("SettingsPanel", () => {
     expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ javaPath: JAVA[0].path }));
   });
 
+  it("探测列表之外的已保存 Java 路径仍然可见，可以改回自动", async () => {
+    const javaPath = "/opt/jdk/bin/java";
+    const onSave = renderPanel({ javaPath });
+    const select = screen.getByLabelText("Java 运行时");
+    expect(select).toHaveValue(javaPath);
+    expect(screen.getByRole("option", { name: /手动指定/ })).toHaveTextContent(javaPath);
+
+    await userEvent.selectOptions(select, "");
+    await userEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ javaPath: null }));
+  });
+
+  it("浏览时允许选择没有扩展名的 Java，保存所选文件", async () => {
+    const javaPath = "/opt/my jdk/bin/java";
+    vi.mocked(open).mockResolvedValue(javaPath);
+    const onSave = renderPanel();
+
+    await userEvent.click(screen.getByRole("button", { name: "浏览 Java 可执行文件" }));
+    expect(vi.mocked(open).mock.calls[0][0]).not.toHaveProperty("filters");
+    expect(screen.getByLabelText("Java 运行时")).toHaveValue(javaPath);
+    await userEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ javaPath }));
+  });
+
   it("显示回退原因与外部错误", () => {
     render(
       <SettingsPanel
@@ -188,6 +219,27 @@ describe("SettingsPanel", () => {
 
     expect(screen.getByText(/已回退到 D:\\data/)).toBeInTheDocument();
     expect(screen.getByText(/磁盘只读/)).toBeInTheDocument();
+  });
+
+  it("自定义目录回退后只改下载源，仍保留原配置目录", async () => {
+    const onSave = renderPanel({
+      isCustom: true,
+      fallbackReason: "当前目录不可写",
+      gameDir: "D:\\fallback",
+    });
+    await userEvent.selectOptions(screen.getByLabelText("下载源"), "bmclapi");
+    await userEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ gameDir: "C:\\games\\qcl" }));
+  });
+
+  it("即使自定义目录和默认目录相同，恢复默认仍提交 null", async () => {
+    const onSave = renderPanel({ isCustom: true });
+
+    await userEvent.click(screen.getByRole("button", { name: "恢复默认" }));
+    await userEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ gameDir: null }));
   });
 
   it("下载源默认是官方，选中镜像后提交 bmclapi", async () => {
@@ -388,6 +440,7 @@ describe("移除实例", () => {
       name: "默认",
       gameDir: "C:\\games\\qcl",
       isDefaultDir: false,
+      canDeleteFiles: true,
       active: true,
       selectedVersion: null,
       loaderVersion: null,
@@ -403,6 +456,14 @@ describe("移除实例", () => {
       loaderKind: null,
     },
   ];
+
+  it("后端未确认目录可以删除时只允许移除记录", async () => {
+    renderPanel({ instances: TWO_INSTANCES.map((item) => ({ ...item, canDeleteFiles: false })) });
+    await userEvent.click(screen.getAllByRole("button", { name: "移除" })[0]);
+    expect(screen.getByText(/此处将保留全部文件/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "仅移除" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "连文件夹删除" })).toBeNull();
+  });
 
   it("先问一次，再让用户选「仅移除」还是「连文件夹删除」", async () => {
     // 删文件不可逆，所以不能一个按钮直接执行。
