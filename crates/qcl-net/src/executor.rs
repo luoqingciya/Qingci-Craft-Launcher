@@ -8,7 +8,7 @@
 //! 精确控制「第几次失败」「并发峰值」，从而确定性验证并发上限、重试耗尽、进度单调等行为，
 //! 而不依赖真实网络。
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -162,7 +162,7 @@ pub trait DownloadOps: Send + Sync {
 /// 并发模型是**固定数量 worker 抢占任务队列**，而非为每个任务起一个协程再用信号量限流：
 /// 后者会在任务数远大于并发数时堆积大量挂起协程，前者内存占用恒定。
 ///
-/// 进度回调在计数器更新后同步触发，并用互斥锁串行化，保证调用方看到的是单调递增序列。
+/// 计数、进度快照和回调在同一把锁内，避免较早的快照比新快照晚发。
 pub async fn execute_plan<F>(
     plan: &DownloadPlan,
     options: &DownloadOptions,
@@ -172,118 +172,77 @@ pub async fn execute_plan<F>(
 where
     F: Fn(Progress) + Send + Sync + 'static,
 {
-    let state = Arc::new(SharedState {
-        downloaded: AtomicUsize::new(0),
-        skipped: AtomicUsize::new(0),
-        completed_bytes: AtomicU64::new(0),
+    let progress = Progress {
+        completed_files: 0,
         total_files: plan.len(),
+        completed_bytes: 0,
         total_bytes: plan.total_bytes(),
-        failures: Mutex::new(Vec::new()),
-        on_progress: Mutex::new(on_progress),
-    });
-
+    };
     if plan.is_empty() {
-        state.emit();
+        on_progress(progress);
         return DownloadReport::default();
     }
 
+    let state = Arc::new(Mutex::new((DownloadReport::default(), progress)));
+    let on_progress = Arc::new(on_progress);
     let tasks = Arc::new(plan.tasks.clone());
     let next_index = Arc::new(AtomicUsize::new(0));
     let worker_count = options.concurrency.max(1).min(tasks.len());
 
-    let mut workers = Vec::with_capacity(worker_count);
+    // 丢弃执行器时同时取消所有 worker，避免取消后仍在后台写文件。
+    let mut workers = tokio::task::JoinSet::new();
     for _ in 0..worker_count {
         let tasks = Arc::clone(&tasks);
         let next_index = Arc::clone(&next_index);
         let state = Arc::clone(&state);
+        let callback = Arc::clone(&on_progress);
         let ops = Arc::clone(&ops);
         let retry = options.retry.clone();
 
-        workers.push(tokio::spawn(async move {
+        workers.spawn(async move {
             loop {
                 let index = next_index.fetch_add(1, Ordering::Relaxed);
                 let Some(task) = tasks.get(index) else {
                     break;
                 };
-                process_task(task, ops.as_ref(), &retry, &state).await;
+                let present = ops.is_present(task).await;
+                if !present
+                    && let Err(error) = download_with_retry(task, ops.as_ref(), &retry).await
+                {
+                    let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+                    state.0.failures.push(DownloadFailure {
+                        path: task.path.clone(),
+                        error,
+                    });
+                    continue;
+                }
+
+                let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+                let (report, progress) = &mut *state;
+                if present {
+                    report.skipped += 1;
+                } else {
+                    report.downloaded += 1;
+                }
+                progress.completed_files += 1;
+                progress.completed_bytes += task.size;
+                callback(*progress);
             }
-        }));
+        });
     }
 
-    for worker in workers {
-        // worker 内部已捕获全部错误，join 失败只可能是 panic，此处不掩盖。
-        let _ = worker.await;
-    }
-
-    let failures = std::mem::take(&mut *state.failures.lock().expect("失败列表锁被污染"));
-    DownloadReport {
-        downloaded: state.downloaded.load(Ordering::Relaxed),
-        skipped: state.skipped.load(Ordering::Relaxed),
-        failures,
-    }
-}
-
-struct SharedState<F> {
-    downloaded: AtomicUsize,
-    skipped: AtomicUsize,
-    completed_bytes: AtomicU64,
-    total_files: usize,
-    total_bytes: u64,
-    failures: Mutex<Vec<DownloadFailure>>,
-    on_progress: Mutex<F>,
-}
-
-impl<F> SharedState<F>
-where
-    F: Fn(Progress),
-{
-    fn emit(&self) {
-        let progress = Progress {
-            completed_files: self.downloaded.load(Ordering::Relaxed)
-                + self.skipped.load(Ordering::Relaxed),
-            total_files: self.total_files,
-            completed_bytes: self.completed_bytes.load(Ordering::Relaxed),
-            total_bytes: self.total_bytes,
-        };
-        let callback = self.on_progress.lock().expect("进度回调锁被污染");
-        callback(progress);
-    }
-}
-
-async fn process_task(
-    task: &DownloadTask,
-    ops: &dyn DownloadOps,
-    retry: &RetryPolicy,
-    state: &SharedState<impl Fn(Progress)>,
-) {
-    if ops.is_present(task).await {
-        state.skipped.fetch_add(1, Ordering::Relaxed);
-        state
-            .completed_bytes
-            .fetch_add(task.size, Ordering::Relaxed);
-        state.emit();
-        return;
-    }
-
-    match download_with_retry(task, ops, retry).await {
-        Ok(()) => {
-            state.downloaded.fetch_add(1, Ordering::Relaxed);
-            state
-                .completed_bytes
-                .fetch_add(task.size, Ordering::Relaxed);
-            state.emit();
-        }
-        Err(error) => {
-            state
-                .failures
-                .lock()
-                .expect("失败列表锁被污染")
-                .push(DownloadFailure {
-                    path: task.path.clone(),
-                    error,
-                });
+    while let Some(result) = workers.join_next().await {
+        if result.is_err() {
+            // 不能把漏掉了文件的计划当成成功，继续进入解压或启动。
+            let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+            state.0.failures.push(DownloadFailure {
+                path: String::new(),
+                error: DownloadError::Other("下载任务异常中断，请重试".to_owned()),
+            });
         }
     }
+    let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+    std::mem::take(&mut state.0)
 }
 
 async fn download_with_retry(
