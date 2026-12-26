@@ -250,6 +250,7 @@ pub async fn install_game_version(
     loader: Option<String>,
     loader_kind: Option<String>,
 ) -> Result<InstallSummary, String> {
+    let _directory = state.use_directory()?;
     let (downloader, game_dir) = state.context()?;
 
     let loader = loader.filter(|value| !value.trim().is_empty());
