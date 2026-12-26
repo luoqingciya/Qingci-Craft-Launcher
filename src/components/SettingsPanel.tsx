@@ -598,7 +598,7 @@ export function SettingsPanel({
         className={`${dirty || message ? "sticky bottom-0 z-10" : ""} ${embedded ? "-mx-5 px-5" : "-mx-4 px-4"} mt-4 flex items-center gap-2 border-t border-[var(--color-border-strong)] bg-[var(--color-surface-raised)] pt-3 pb-2 text-[13px]`}
       >
         {message ? (
-          <p role="alert" className="max-h-16 min-w-0 flex-1 select-text overflow-y-auto break-all text-[var(--color-danger)]">
+          <p tabIndex={0} role="alert" className="max-h-16 min-w-0 flex-1 select-text overflow-y-auto break-all text-[var(--color-danger)]">
             {message}
           </p>
         ) : (

@@ -21,6 +21,7 @@ import {
   type ModHit,
   type ModUpdate,
 } from "../api";
+import { navigateTabs } from "../lib/navigateTabs";
 
 /**
  * 模组页：从 Modrinth 搜索、安装、卸载。
@@ -46,6 +47,7 @@ export function ModsTab({
   version,
   loader,
   instance,
+  active: visible = true,
   locked = false,
   onBusyChange,
 }: {
@@ -54,6 +56,7 @@ export function ModsTab({
   loader: { kind: LoaderKind; label: string } | null;
   /** 当前实例名：切换实例后「已安装」必须重新读，否则会显示上一个实例的模组。 */
   instance: string;
+  active?: boolean;
   locked?: boolean;
   onBusyChange?: (busy: boolean) => void;
 }) {
@@ -102,12 +105,27 @@ export function ModsTab({
   // oxlint-disable-next-line unicorn/no-array-sort
   const sortedResults = sort === "downloads" ? [...results].sort(byDownloads) : results;
 
+  const collapsed = categories.filter((category, i) => i < 8 || selectedCategories.includes(category.id));
+  const more = categories.length - collapsed.length;
   const listRequest = useRef(0);
+  const lastList = useRef<string | null>(null);
   const refreshInstalled = useCallback(() => {
     const request = ++listRequest.current;
     return listMods().then(
       (list) => {
         if (listRequest.current === request) {
+          // 切页期间可能手动替换了文件，未变化时保留后台完成的更新检查。
+          const snapshot = JSON.stringify(list);
+          if (lastList.current !== null && lastList.current !== snapshot) {
+            setReport(NO_UPDATES);
+            setNotice(null);
+            depsRequest.current++;
+            setDeps({});
+            setDepsOpen(null);
+            setDepsLoading(null);
+            setConfirming(null);
+          }
+          lastList.current = snapshot;
           setFiles(list);
           setListError(null);
         }
@@ -123,6 +141,7 @@ export function ModsTab({
 
   // 分类请求失败时，保留关键词搜索。
   useEffect(() => {
+    if (!visible || !version || !modLoader || categories.length) return;
     let cancelled = false;
     listModCategories()
       .then((list) => {
@@ -139,18 +158,24 @@ export function ModsTab({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [visible, version, modLoader, categories.length]);
 
   useEffect(() => {
-    if (instance) {
+    if (visible && instance && version && modLoader) {
       void refreshInstalled();
     }
-  }, [instance, refreshInstalled]);
+  }, [visible, instance, version, modLoader, refreshInstalled]);
+
+  if (!visible && files) {
+    setFiles(null);
+    setConfirming(null);
+  }
 
   async function checkUpdates() {
     if (!version || blocked || installedIds.size === 0) {
       return;
     }
+    const checkedFiles = lastList.current;
     setOperation({ kind: "check" });
     onBusyChange?.(true);
     setConfirming(null);
@@ -159,6 +184,8 @@ export function ModsTab({
     setNotice(null);
     try {
       const found = await checkModUpdates(version, modLoader);
+      // 切页期间目录可能被其他程序改动，旧列表的报告不能套在新列表上。
+      if (lastList.current !== checkedFiles) return;
       setReport(found);
       if (found.updates.length > 0) {
         setNotice(`${found.updates.length} 个模组有新版本`);
@@ -166,7 +193,7 @@ export function ModsTab({
         setNotice(manualCount ? "有 Modrinth 来源的模组均为最新版本" : "所有模组都是最新版本");
       }
     } catch (cause: unknown) {
-      setError(String(cause));
+      if (lastList.current === checkedFiles) setError(String(cause));
     } finally {
       setOperation(null);
       onBusyChange?.(false);
@@ -187,8 +214,9 @@ export function ModsTab({
     setDepsOpen(null);
     setDepsLoading(null);
     setDeps({});
+    let result = null;
     try {
-      setNotice(await run());
+      result = await run();
     } catch (cause: unknown) {
       setError(String(cause));
     } finally {
@@ -196,6 +224,7 @@ export function ModsTab({
       setReport(NO_UPDATES);
       setConfirming(null);
       await refreshInstalled();
+      setNotice(result);
       setOperation(null);
       onBusyChange?.(false);
     }
@@ -223,6 +252,7 @@ export function ModsTab({
       return;
     }
     setSearching(true);
+    setResults([]);
     setResolvedQuery(null);
     setError(null);
     setNotice(null);
@@ -306,10 +336,10 @@ export function ModsTab({
   if (!version || !loader) {
     return (
       <div className="mx-auto w-full max-w-[720px] px-6 py-10">
-        <h2 className="text-[15px] font-medium">模组</h2>
+        <h2 className="text-[16px] font-semibold">模组 <span className="ml-2 text-[13px] font-normal break-all text-[var(--color-text-secondary)]">当前实例 · {instance}</span></h2>
         <p className="mt-2 text-[13px] leading-relaxed text-[var(--color-text-secondary)]">
           {version
-            ? "当前是原版，模组不会被加载。请先在「启动」页选择加载器。"
+            ? `${version} 当前是原版，模组不会被加载。请先在「启动」页选择加载器。`
             : "先选择一个版本，再选择加载器。"}
         </p>
       </div>
@@ -317,15 +347,15 @@ export function ModsTab({
   }
 
   return (
-    <div className="mx-auto flex h-full w-full max-w-[760px] flex-col gap-4 px-6 py-6">
+    <div className="mx-auto flex h-full w-full max-w-[760px] flex-col gap-3 px-6 py-4 [overflow-wrap:anywhere]">
       <div>
-        <h2 className="text-[15px] font-medium">模组</h2>
-        <p className="mt-1 text-[12px] text-[var(--color-text-secondary)]">
-          为 {version} · {loader.label} 搜索 Modrinth 上的模组
+        <h2 className="text-[16px] font-semibold">模组 <span className="ml-2 text-[13px] font-normal break-all text-[var(--color-text-secondary)]">当前实例 · {instance}</span></h2>
+        <p className="mt-1 text-[13px] text-[var(--color-text-secondary)]">
+          {version} · {loader.label}
         </p>
       </div>
 
-      <div role="tablist" aria-label="模组视图" className="flex gap-1 border-b border-[var(--color-border-subtle)]">
+      <div role="tablist" aria-label="模组视图" onKeyDown={navigateTabs} className="flex gap-1 border-b border-[var(--color-border-subtle)]">
         <SubTab active={view === "search"} onClick={() => setView("search")}>
           搜索
         </SubTab>
@@ -344,7 +374,7 @@ export function ModsTab({
         <p className="text-[12px] text-[var(--color-text-muted)]">实例正在使用中，可浏览模组，稍后再安装或更新。</p>
       )}
       {listError && (
-        <p className="break-all text-[12px] text-[var(--color-danger)]">
+        <p tabIndex={0} role="alert" className="max-h-20 shrink-0 select-text overflow-y-auto text-[13px] text-[var(--color-danger)]">
           已装模组读取失败：{listError}
           <button type="button" className="ml-2 underline" onClick={() => {
             setListError(null);
@@ -352,22 +382,25 @@ export function ModsTab({
           }}>重试</button>
         </p>
       )}
-      {notice && <p className="text-[12px] text-[var(--color-success)]">{notice}</p>}
-      {error && <p className="text-[12px] text-[var(--color-danger)]">{error}</p>}
+      {notice && <p tabIndex={0} role="status" className="max-h-20 shrink-0 select-text overflow-y-auto text-[13px] text-[var(--color-success)]">{notice}</p>}
+      {error && <p tabIndex={0} role="alert" className="max-h-20 shrink-0 select-text overflow-y-auto text-[13px] text-[var(--color-danger)]">{error}</p>}
 
       {view === "search" && (
         <>
       <form
-        className="flex gap-2"
+        role="search"
+        className="flex shrink-0 gap-2"
         onSubmit={(event) => {
           event.preventDefault();
           void submit();
         }}
       >
         <input
+          aria-label="搜索 Modrinth 模组"
+          readOnly={searching}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
-          placeholder="搜索模组，如 sodium / 钠（也可只点下面的分类）"
+          placeholder="搜索 Modrinth 模组，如 sodium 或 钠"
           spellCheck={false}
           className="min-w-0 flex-1 rounded-xl bg-[var(--color-surface-raised)] px-3.5 py-2.5 text-[13px] ring-1 ring-inset ring-[var(--color-border-subtle)] outline-none placeholder:text-[var(--color-text-muted)] focus:ring-[var(--color-accent)]"
         />
@@ -382,17 +415,18 @@ export function ModsTab({
 
       {categories.length > 0 && (
         <div
-          className="flex gap-1.5 overflow-x-auto pb-0.5"
+          className="flex max-h-28 shrink-0 flex-wrap gap-1.5 overflow-y-auto p-1"
           role="group"
           aria-label="按分类筛选"
         >
-          {(showAllCategories ? categories : categories.slice(0, 8)).map((category) => {
+          {(showAllCategories ? categories : collapsed).map((category) => {
             const active = selectedCategories.includes(category.id);
             return (
               <button
                 key={category.id}
                 type="button"
                 aria-pressed={active}
+                disabled={searching}
                 onClick={() => toggleCategory(category.id)}
                 className={`shrink-0 whitespace-nowrap rounded-full px-3 py-1 text-[12px] transition-colors ${
                   active
@@ -405,34 +439,40 @@ export function ModsTab({
             );
           })}
 
-          {categories.length > 8 && (
+          {(showAllCategories || more > 0) && (
             <button
               type="button"
+              aria-expanded={showAllCategories}
               onClick={() => setShowAllCategories((current) => !current)}
               className="shrink-0 whitespace-nowrap rounded-full px-3 py-1 text-[12px] text-[var(--color-text-muted)] hover:bg-[var(--color-surface-hover)]"
             >
-              {showAllCategories ? "收起" : `更多 ${categories.length - 8}`}
+              {showAllCategories ? "收起" : `更多 ${more}`}
             </button>
           )}
         </div>
       )}
 
       {resolvedQuery && (
-        <p className="text-[11px] text-[var(--color-text-muted)]">
+        <p className="text-[12px] text-[var(--color-text-muted)]">
           已按 <span className="font-mono">{resolvedQuery}</span> 搜索（Modrinth 只索引英文）
         </p>
       )}
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="min-h-32 flex-1 overflow-y-auto" aria-busy={searching}>
+        {!searched && !searching && !error && (
+          <p className="py-6 text-center text-[13px] text-[var(--color-text-secondary)]">
+            {categories.length ? "输入模组名或选择分类，搜索适配当前版本和加载器的模组。" : "输入模组名，按 Enter 搜索适配当前版本和加载器的模组。"}
+          </p>
+        )}
         {searched && results.length === 0 && !searching && !error && (
-          <p className="py-6 text-[13px] text-[var(--color-text-muted)]">
+          <p role="status" className="py-6 text-[13px] text-[var(--color-text-muted)]">
             没有找到适配该版本的模组。
           </p>
         )}
 
         {searched && results.length > 0 && (
           <div className="flex items-center justify-between gap-2 pb-1">
-            <span className="text-[11px] text-[var(--color-text-muted)]">
+            <span role="status" className="text-[12px] text-[var(--color-text-muted)]">
               <span className="tabular-nums">{results.length}</span> 个结果 · 适配{" "}
               <span className="font-mono">{version}</span> ·{" "}
               {loader.label}
@@ -446,7 +486,7 @@ export function ModsTab({
                     type="button"
                     aria-pressed={active}
                     onClick={() => setSort(item.id)}
-                    className={`rounded-md px-2 py-0.5 text-[11px] transition-colors ${
+                    className={`rounded-md px-2 py-0.5 text-[12px] transition-colors ${
                       active
                         ? "bg-[var(--color-accent-soft)] font-medium text-[var(--color-accent-text)]"
                         : "text-[var(--color-text-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-secondary)]"
@@ -468,23 +508,23 @@ export function ModsTab({
             >
               <ModIcon url={hit.iconUrl} title={hit.title} />
               <div className="min-w-0 flex-1">
-                <div className="flex items-baseline gap-2">
-                  <span className="truncate text-[14px] font-medium">
+                <div className="flex flex-wrap items-baseline gap-x-2">
+                  <span className="min-w-0 text-[14px] font-medium">
                     {hit.zhName ?? hit.title}
                   </span>
                   {hit.zhName && (
-                    <span className="shrink-0 truncate text-[12px] text-[var(--color-text-muted)]">
+                    <span className="min-w-0 text-[12px] text-[var(--color-text-muted)]">
                       {hit.title}
                     </span>
                   )}
-                  <span className="shrink-0 text-[11px] text-[var(--color-text-muted)]">
+                  <span className="min-w-0 text-[12px] text-[var(--color-text-muted)]">
                     {hit.author}
                   </span>
                 </div>
                 <p className="mt-1 line-clamp-2 text-[12px] leading-relaxed text-[var(--color-text-secondary)]">
                   {hit.description}
                 </p>
-                <p className="mt-1 flex items-center gap-3 text-[11px] text-[var(--color-text-muted)]">
+                <p className="mt-1 flex items-center gap-3 text-[12px] text-[var(--color-text-muted)]">
                   <span className="tabular-nums">{formatDownloads(hit.downloads)} 次下载</span>
                   {/* 描述保持英文：机翻长文本的术语质量不稳，不如让用户看原页 */}
                   <button
@@ -506,7 +546,7 @@ export function ModsTab({
                 </p>
 
                 {depsOpen === hit.projectId && (
-                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[12px]">
                     {depsLoading === hit.projectId ? (
                       <span className="text-[var(--color-text-muted)]">读取依赖…</span>
                     ) : (deps[hit.projectId] ?? []).length === 0 ? (
@@ -554,7 +594,7 @@ export function ModsTab({
       )}
 
       {view === "installed" && (
-      <section className="flex min-h-0 flex-1 flex-col rounded-xl bg-[var(--color-surface-raised)] p-3.5 ring-1 ring-inset ring-[var(--color-border-subtle)]">
+      <section className="flex min-h-52 flex-1 flex-col overflow-y-auto rounded-xl bg-[var(--color-surface-raised)] p-3.5 ring-1 ring-inset ring-[var(--color-border-subtle)]">
         <div className="flex shrink-0 items-center justify-between gap-2">
           <h3 className="text-[12px] uppercase tracking-wider text-[var(--color-text-muted)]">
             {files ? `已安装 ${installed.length} 个` : listError ? "未能读取列表" : "正在读取…"}
@@ -563,7 +603,7 @@ export function ModsTab({
             type="button"
             onClick={() => void checkUpdates()}
             disabled={blocked || installedIds.size === 0}
-            className="shrink-0 rounded-md px-2 py-1 text-[11px] text-[var(--color-accent-text)] hover:bg-[var(--color-accent-soft)] disabled:opacity-40"
+            className="shrink-0 rounded-md px-2 py-1 text-[12px] text-[var(--color-accent-text)] hover:bg-[var(--color-accent-soft)] disabled:opacity-40"
           >
             {operation?.kind === "check" ? "检查中…" : "检查更新"}
           </button>
@@ -588,7 +628,7 @@ export function ModsTab({
             <p className="text-[12px] font-medium text-[var(--color-warning)]">
               {incompatible.length} 个模组不适配 {version} · {loader.label}
             </p>
-            <p className="mt-1 max-h-14 overflow-y-auto break-all font-mono text-[11px] leading-relaxed text-[var(--color-text-secondary)]">
+            <p tabIndex={0} className="mt-1 max-h-14 overflow-y-auto break-all font-mono text-[11px] leading-relaxed text-[var(--color-text-secondary)]">
               {incompatible.map((item) => item.fileName).join("、")}
             </p>
             <p className="mt-1 text-[11px] leading-relaxed text-[var(--color-text-muted)]">
@@ -601,13 +641,13 @@ export function ModsTab({
             还没有安装任何模组。
           </p>
         ) : (
-          <ul className="mt-2 flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto">
+          <ul className="mt-2 flex flex-col gap-1">
             {installed.map((item) => {
               const name = item.fileName;
               const update = updatesByName.get(name);
               return (
               <li key={name} className="flex items-center gap-2">
-                <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-[var(--color-text-secondary)]">
+                <span className="min-w-0 flex-1 select-text break-all font-mono text-[12px] text-[var(--color-text-secondary)]">
                   {name}
                 </span>
 
@@ -619,21 +659,21 @@ export function ModsTab({
                   <span className="shrink-0 text-[11px] text-[var(--color-warning)]">检查失败</span>
                 )}
                 {incompatibleNames.has(name) && (
-                  <span className="shrink-0 rounded bg-[var(--color-warning)]/15 px-1.5 py-0.5 text-[10px] text-[var(--color-warning)]">
+                  <span className="shrink-0 rounded bg-[var(--color-warning)]/15 px-1.5 py-0.5 text-[12px] text-[var(--color-warning)]">
                     不适配
                   </span>
                 )}
 
                 {update && (
                   <>
-                    <span className="shrink-0 text-[11px] text-[var(--color-warning)]">
+                    <span className="max-w-[34%] break-all text-[12px] text-[var(--color-warning)]">
                       {update.currentVersion} → {update.latestVersion}
                     </span>
                     <button
                       type="button"
                       onClick={() => void applyUpdate(update)}
                       disabled={blocked}
-                      className="shrink-0 rounded-md px-2 py-1 text-[11px] text-[var(--color-accent-text)] ring-1 ring-inset ring-[var(--color-accent)]/40 hover:bg-[var(--color-accent-soft)] disabled:opacity-40"
+                      className="shrink-0 rounded-md px-2 py-1 text-[12px] text-[var(--color-accent-text)] ring-1 ring-inset ring-[var(--color-accent)]/40 hover:bg-[var(--color-accent-soft)] disabled:opacity-40"
                     >
                       {operation?.kind === "update" && operation.id === name ? "更新中…" : "更新"}
                     </button>
@@ -646,7 +686,7 @@ export function ModsTab({
                       type="button"
                       onClick={() => void remove(name)}
                       disabled={blocked}
-                      className="shrink-0 rounded-md px-2 py-1 text-[11px] text-[var(--color-danger)] ring-1 ring-inset ring-[var(--color-danger)]/40 hover:bg-[var(--color-danger)]/10 disabled:opacity-40"
+                      className="shrink-0 rounded-md px-2 py-1 text-[12px] text-[var(--color-danger)] ring-1 ring-inset ring-[var(--color-danger)]/40 hover:bg-[var(--color-danger)]/10 disabled:opacity-40"
                     >
                       {operation?.kind === "remove" && operation.id === name ? "删除中…" : "确认删除"}
                     </button>
@@ -654,7 +694,7 @@ export function ModsTab({
                       type="button"
                       disabled={blocked}
                       onClick={() => setConfirming(null)}
-                      className="shrink-0 rounded-md px-2 py-1 text-[11px] text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)]"
+                      className="shrink-0 rounded-md px-2 py-1 text-[12px] text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)]"
                     >
                       取消
                     </button>
@@ -664,7 +704,7 @@ export function ModsTab({
                     type="button"
                     disabled={blocked}
                     onClick={() => setConfirming(name)}
-                    className="shrink-0 rounded-md px-2 py-1 text-[11px] text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-danger)]"
+                    className="shrink-0 rounded-md px-2 py-1 text-[12px] text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-danger)]"
                   >
                     删除
                   </button>
@@ -740,6 +780,7 @@ function SubTab({
     <button
       type="button"
       role="tab"
+      tabIndex={active ? 0 : -1}
       aria-selected={active}
       onClick={onClick}
       className={`-mb-px flex items-center border-b-2 px-3 py-2 text-[13px] transition-colors ${

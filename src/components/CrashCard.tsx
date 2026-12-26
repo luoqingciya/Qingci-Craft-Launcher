@@ -66,6 +66,7 @@ export function CrashCard({
           {summary.lines.length > 0 && (
             <pre
               ref={textRef}
+              tabIndex={0}
               className="mt-2 max-h-40 select-text overflow-y-auto whitespace-pre-wrap break-all font-mono text-[12px] leading-relaxed text-[var(--color-text-secondary)]"
             >
               {summary.lines.join("\n")}

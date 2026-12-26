@@ -588,8 +588,23 @@ describe("跨页模组操作", () => {
     await userEvent.click(screen.getByRole("tab", { name: "模组" }));
     expect(screen.getByRole("button", { name: "检查中…" })).toBeDisabled();
     expect(check).toHaveBeenCalledOnce();
-    await act(async () => finish({ updates: [], incompatible: [], failed: [] }));
     await userEvent.click(screen.getByRole("tab", { name: "启动" }));
+    await act(async () => finish({ updates: [], incompatible: [], failed: [] }));
     expect(screen.getByRole("button", { name: /^启动游戏/ })).toBeEnabled();
+    await userEvent.click(screen.getByRole("tab", { name: "模组" }));
+    expect(await screen.findByText(/所有模组都是最新版本/)).toBeVisible();
+  });
+
+  it("按需加载模组页，离开后保留搜索条件", async () => {
+    const categories = vi.spyOn(api, "listModCategories").mockResolvedValue([]);
+    vi.spyOn(api, "listMods").mockResolvedValue([]);
+    renderView({ selected: "26.3", loader: "0.20.1" });
+    expect(categories).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("tab", { name: "模组" }));
+    await userEvent.type(screen.getByLabelText("搜索 Modrinth 模组"), "iris");
+    await userEvent.click(screen.getByRole("tab", { name: "启动" }));
+    expect(screen.queryByRole("textbox", { name: "搜索 Modrinth 模组" })).toBeNull();
+    await userEvent.click(screen.getByRole("tab", { name: "模组" }));
+    expect(screen.getByLabelText("搜索 Modrinth 模组")).toHaveValue("iris");
   });
 });

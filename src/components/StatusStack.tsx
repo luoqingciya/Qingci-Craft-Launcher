@@ -66,7 +66,7 @@ export function StatusStack({
             />
           </div>
           {progress.source && (
-            <p className="mt-2 max-h-[16vh] overflow-y-auto [overflow-wrap:anywhere] text-[12px] text-[var(--color-text-muted)]">
+            <p tabIndex={0} className="mt-2 max-h-[16vh] overflow-y-auto [overflow-wrap:anywhere] text-[12px] text-[var(--color-text-muted)]">
               已使用{progress.source !== "bmclapi" && "原站"}
               {progress.source === "mixed" && "和"}
               {progress.source !== "official" && (
@@ -121,7 +121,7 @@ function StatusCard({
           )}
         </svg>
       </span>
-      <p className="max-h-[22vh] min-w-0 flex-1 select-text overflow-y-auto [overflow-wrap:anywhere] text-[13px] leading-relaxed text-[var(--color-text-primary)]">
+      <p tabIndex={0} className="max-h-[22vh] min-w-0 flex-1 select-text overflow-y-auto [overflow-wrap:anywhere] text-[13px] leading-relaxed text-[var(--color-text-primary)]">
         {children}
       </p>
       <button
