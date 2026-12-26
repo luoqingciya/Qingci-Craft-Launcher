@@ -21,12 +21,14 @@
 //! - **1.12.2 及更早**：只有 `minecraftArguments` 字符串，同样父在前、子追加
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use qcl_core::version::VersionMeta;
 use qcl_net::HttpDownloader;
 
-use crate::manifest::{ManifestError, fetch_manifest, fetch_meta, resolve_version};
+use crate::manifest::{
+    ManifestError, fetch_manifest, fetch_meta, meta_path, read_meta, resolve_version,
+};
 
 /// 合并父版本时可能出现的错误。
 #[derive(Debug, thiserror::Error)]
@@ -147,7 +149,7 @@ pub async fn resolve_inherited(
         return Ok(child);
     };
 
-    let parent = match read_local(game_dir, &parent_id) {
+    let parent = match read_meta(game_dir, &parent_id) {
         Some(meta) => meta,
         None => {
             let manifest =
@@ -188,18 +190,6 @@ fn declared_parent(game_dir: &Path, version: &str) -> Result<Option<String>, Inh
         .get("inheritsFrom")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned))
-}
-
-fn read_local(game_dir: &Path, version: &str) -> Option<VersionMeta> {
-    let raw = std::fs::read_to_string(meta_path(game_dir, version)).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
-fn meta_path(game_dir: &Path, version: &str) -> PathBuf {
-    game_dir
-        .join("versions")
-        .join(version)
-        .join(format!("{version}.json"))
 }
 
 #[cfg(test)]

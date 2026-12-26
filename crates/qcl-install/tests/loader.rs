@@ -258,6 +258,24 @@ async fn fetch_profile_hits_the_expected_endpoint() {
 }
 
 #[tokio::test]
+async fn mismatched_fabric_parent_rejects_the_response() {
+    let dir = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(PROFILE))
+        .mount(&server)
+        .await;
+
+    let error = fetch_profile_from(&downloader(&dir), &server.uri(), "1.20.1", "0.20.1")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, LoaderError::ParentMismatch { expected, actual }
+        if expected == "1.20.1" && actual == "26.3")
+    );
+}
+
+#[tokio::test]
 async fn loader_list_parses_the_official_shape() {
     let dir = TempDir::new().expect("临时目录");
     let server = MockServer::start().await;
