@@ -265,6 +265,72 @@ async fn executor_skips_files_that_are_already_valid() {
 }
 
 #[tokio::test]
+async fn limited_download_accepts_exact_size_and_sends_only_public_headers() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/manifest.json"))
+        .and(wiremock::matchers::header("user-agent", "QCL-Test"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"1234".to_vec()))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let (_dir, downloader) = downloader();
+    let url = format!("{}/manifest.json", server.uri());
+    assert_eq!(
+        downloader
+            .fetch_bytes_limited(&url, "QCL-Test", 4)
+            .await
+            .unwrap(),
+        b"1234"
+    );
+    let error = downloader
+        .fetch_bytes_limited(&url, "QCL-Test", 3)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, DownloadError::Other(_)));
+    for request in server.received_requests().await.unwrap() {
+        assert!(!request.headers.contains_key("authorization"));
+    }
+}
+
+#[tokio::test]
+async fn limited_download_rejects_chunked_overflow_without_waiting_for_eof() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    // 不给 Content-Length 或结束块。超过上限时就该返回，不能等正文传完。
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/translations.json",
+        listener.local_addr().unwrap()
+    );
+    let (_dir, downloader) = downloader();
+    let serve = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut lines = BufReader::new(&mut socket).lines();
+        while lines
+            .next_line()
+            .await
+            .unwrap()
+            .is_some_and(|line| !line.is_empty())
+        {}
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n",
+            )
+            .await
+            .unwrap();
+        socket
+    };
+    let (_socket, result) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(serve, downloader.fetch_bytes_limited(&url, "QCL-Test", 3))
+    })
+    .await
+    .expect("超限后应停止读取");
+    assert!(matches!(result, Err(DownloadError::Other(message)) if message.contains("3 字节")));
+}
+
+#[tokio::test]
 async fn fetch_size_falls_back_to_content_range() {
     // 真实 CDN 常在分块传输时不给 Content-Length（Fabric 的 Cloudflare 就是这样），
     // 所以 HEAD 拿不到长度时必须退到 `Range: bytes=0-0`。

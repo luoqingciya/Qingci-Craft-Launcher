@@ -8,25 +8,13 @@
 //! 结果里的标题与描述也都是英文。译名库让「钠 / 锂 / 机械动力」这些中文习惯叫法
 //! 至少在结果里能认出来。
 //!
-//! # 数据从哪来
-//!
-//! 三份 JSON 托管在制品仓库（`qcl-mod` 文件夹），**启动时拉一份到本地缓存**，
-//! 不再随二进制打包。理由是这类数据要长期增补：跟着版本走意味着「加一个译名
-//! 就得发一次版」，而它本来只是数据，不该绑定代码的发布节奏。
-//!
-//! # 代价，以及为什么接受
-//!
-//! - **首次启动要联网**：没网、或仓库不可达时界面上只有英文名。刻意**不内置**一份兜底——
-//!   内置之后远端更新不生效时，会变成「我明明改了网站，为什么还是旧的」这种更难查的问题。
-//! - **拉取失败不清缓存**：沿用上次成功的那份，只是可能旧。清空比旧更糟。
-//! - **每份文件按仓库给的 SHA-256 校验**：不匹配就整次作废，不写缓存。
-//! - **三份要么全成、要么全不动**：只更新一半会出现「名字是新的、别名是旧的」，
-//!   排查时几乎不可能想到是这个原因。
-//!
-//! 维护方式：在制品仓库更新 `qcl-mod` 下的三个文件即可，客户端下次启动生效
-//! （24 小时内不重复拉取）。
+//! 启动时优先整组加载旧版缓存，缓存缺失或损坏就用内置基础词条。
+//! 后台刷新失败时保留已加载的数据。
+
+mod bundle;
 
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
@@ -35,6 +23,7 @@ use qcl_net::{HttpDownloader, verify_sha256};
 use serde::Deserialize;
 
 use crate::ModError;
+use bundle::Tables;
 
 /// 制品仓库根地址。
 pub const DEFAULT_BASE: &str = "https://pypi.luoqingciya.cn";
@@ -93,14 +82,6 @@ const PACKAGES: [Package; 3] = [
     },
 ];
 
-/// 三张表。用 `RwLock` 而不是 `OnceLock`：刷新成功后要整组替换。
-#[derive(Debug, Default)]
-struct Tables {
-    names: HashMap<String, String>,
-    aliases: HashMap<String, String>,
-    categories: HashMap<String, String>,
-}
-
 fn tables() -> &'static RwLock<Tables> {
     static TABLES: OnceLock<RwLock<Tables>> = OnceLock::new();
     TABLES.get_or_init(|| RwLock::new(Tables::default()))
@@ -123,26 +104,35 @@ pub fn cache_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(CACHE_DIR)
 }
 
-/// 从缓存目录加载三张表。
-///
-/// 启动时调一次。任何一个文件缺失或损坏都只是让对应那张表为空——不 panic，
-/// 也不清掉其它文件：译名缺失只会退回英文名，不值得让启动失败。
+// 旧版缓存和内置数据均按完整的三张表加载，避免混用不同来源的译名与别名。
+fn fallback(dir: &Path) -> Tables {
+    read_tables(Some(dir))
+        .or_else(|| read_tables(None))
+        .unwrap_or_default()
+}
+
+fn read_tables(dir: Option<&Path>) -> Option<Tables> {
+    let read = |name: &str, embedded: &str| match dir {
+        Some(path) => serde_json::from_slice(&fs::read(path.join(name)).ok()?).ok(),
+        None => serde_json::from_str(embedded).ok(),
+    };
+    let next = Tables {
+        names: read("mod-zh.json", include_str!("embedded/mod-zh.json"))?,
+        aliases: read(
+            "mod-search-aliases.json",
+            include_str!("embedded/mod-search-aliases.json"),
+        )?,
+        categories: read(
+            "mod-categories-zh.json",
+            include_str!("embedded/mod-categories-zh.json"),
+        )?,
+    };
+    next.valid().then_some(next)
+}
+
+/// 离线启动也能使用基础译名。
 pub fn load_cache(data_dir: &Path) {
-    let dir = cache_dir(data_dir);
-    let mut next = Tables::default();
-
-    for package in &PACKAGES {
-        let Ok(raw) = std::fs::read_to_string(dir.join(package.file)) else {
-            continue;
-        };
-        let parsed = parse(&raw, package.file);
-        match package.kind {
-            Kind::Names => next.names = parsed,
-            Kind::Aliases => next.aliases = parsed,
-            Kind::Categories => next.categories = parsed,
-        }
-    }
-
+    let next = fallback(&cache_dir(data_dir));
     if let Ok(mut guard) = tables().write() {
         *guard = next;
     }
@@ -386,13 +376,14 @@ mod tests {
     }
 
     #[test]
-    fn empty_tables_are_the_normal_state_before_the_first_fetch() {
+    fn offline_first_start_has_names_aliases_and_categories() {
         let _guard = lock();
-        // 不内置数据，所以「一张表都没有」是合法的启动状态。
-        set_tables("{}", "{}", "{}");
-        assert_eq!(entry_count(), 0);
-        assert_eq!(zh_name("sodium"), None);
-        assert_eq!(resolve_query("钠"), "钠", "别名表空时原样返回");
+        let dir = TempDir::new().unwrap();
+        load_cache(dir.path());
+        assert_eq!(zh_name("iris").as_deref(), Some("铱 · 光影加载器"));
+        assert_eq!(resolve_query("小地图"), "minimap");
+        assert_eq!(category_label("optimization").as_deref(), Some("优化"));
+        assert!(!cache_dir(dir.path()).exists());
     }
 
     #[test]
@@ -423,13 +414,19 @@ mod tests {
         let dir = TempDir::new().expect("临时目录");
         let cache = cache_dir(dir.path());
         std::fs::create_dir_all(&cache).expect("建目录");
-        // 只有一份，而且是坏 JSON。
-        std::fs::write(cache.join("mod-zh.json"), "{ 坏掉的").expect("写文件");
-
+        std::fs::write(
+            cache.join("mod-zh.json"),
+            r#"{"private-entry":"旧版自定义"}"#,
+        )
+        .unwrap();
+        std::fs::write(cache.join("mod-search-aliases.json"), "{坏掉的").unwrap();
         load_cache(dir.path());
 
-        assert_eq!(entry_count(), 0);
-        assert_eq!(zh_name("sodium"), None);
+        assert_eq!(zh_name("private-entry"), None);
+        assert_eq!(zh_name("sodium").as_deref(), Some("钠"));
+        assert_eq!(resolve_query("钠"), "sodium");
+        assert!(category_label("optimization").is_some());
+        assert!(!cache_is_fresh(dir.path()));
     }
 
     #[test]

@@ -36,7 +36,7 @@ A cross-platform, lightweight Minecraft: Java Edition launcher built with **Taur
 | Loaders | ✅ | Choose Fabric, Forge or NeoForge. Forge 1.16.5, 1.20.1 and NeoForge 21.1.72 verified into the main menu |
 | Mod management | ✅ | Modrinth search / install / remove / update check; required dependencies installed automatically and previewable before install |
 | Mod status | ✅ | Installed projects are marked; update checks also report mods incompatible with the current version |
-| Chinese names & filters | ✅ | Name database fetched from a registry and cached at startup; Chinese keyword aliases; 19 localised categories |
+| Chinese names & filters | ✅ | [Independent translations](https://github.com/luoqingciya/Qingci-Mod-Translations), offline defaults, Chinese search aliases and 19 localised categories |
 | Log tools | ✅ | Filter by level, search, one-click copy (copies the filtered lines) |
 | Crash summary | ✅ | Non-zero exit produces a verdict; reads `crash-reports/` when present |
 | Auto-update | ✅ | Installed builds check automatically; nothing installs without a valid signature |
@@ -86,7 +86,7 @@ crates/          Rust domain layer (all testable without a GUI)
 src-tauri/       Tauri app layer (thin adapter: IPC and state only)
 src/             React 19 frontend
 docs/            Development plan, release guide and architecture decision records
-assets/          Brand assets (icon sources, mod name database)
+assets/          Brand assets (icon sources)
 ```
 
 ## Installation
