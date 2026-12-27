@@ -8,79 +8,31 @@
 //! 结果里的标题与描述也都是英文。译名库让「钠 / 锂 / 机械动力」这些中文习惯叫法
 //! 至少在结果里能认出来。
 //!
-//! 启动时优先整组加载旧版缓存，缓存缺失或损坏就用内置基础词条。
-//! 后台刷新失败时保留已加载的数据。
+//! 启动时依次选择完整的新版缓存、旧版三份缓存、随包提供的基础译名。
+//! 过期后在后台检查独立数据仓库的发布清单。按版本取完整数据包，
+//! 校验通过才原子替换缓存和内存表。网络失败不影响已有译名。
 
 mod bundle;
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 
-use qcl_net::{HttpDownloader, verify_sha256};
-use serde::Deserialize;
+use qcl_net::{HttpDownloader, write_atomic};
 
 use crate::ModError;
-use bundle::Tables;
+use bundle::{Bundle, MAX_SIZE, Manifest, Tables};
 
-/// 制品仓库根地址。
-pub const DEFAULT_BASE: &str = "https://pypi.luoqingciya.cn";
+/// 独立译名库的 GitHub Releases，清单和数据包均可匿名下载。
+pub const DEFAULT_BASE: &str = "https://github.com/luoqingciya/Qingci-Mod-Translations/releases";
 
 /// 缓存目录名，位于应用数据目录下。
 const CACHE_DIR: &str = "mod-data";
+const BUNDLE: &str = "translations.json";
 
 /// 缓存多久算过期。到期前不再打扰仓库。
 const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// 制品仓库的下载令牌。
-///
-/// 权限范围**只有** `qcl-mod` 文件夹的 download。泄露的后果是别人能下到这三份公开的
-/// 译名数据，所以随客户端分发可以接受；**不要**把它扩权成别的权限，也不要用它访问
-/// 仓库里的其它东西。
-///
-/// 需要轮换时改这里；CI 也可以注入 `QCL_PYPI_TOKEN` 覆盖，那样源码里就不必再留值。
-const FALLBACK_TOKEN: &str = "pypi-GJUljub1ovn0f93vvKOhdLJTx4vnpuwSbzbcNh1aiA0";
-
-fn token() -> &'static str {
-    option_env!("QCL_PYPI_TOKEN").unwrap_or(FALLBACK_TOKEN)
-}
-
-/// 一份数据的用途。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Names,
-    Aliases,
-    Categories,
-}
-
-/// 仓库里的一个制品。
-struct Package {
-    /// 制品名（`/api/v1/packages/{name}`）。
-    name: &'static str,
-    /// 缓存文件名。
-    file: &'static str,
-    kind: Kind,
-}
-
-const PACKAGES: [Package; 3] = [
-    Package {
-        name: "mod-zh",
-        file: "mod-zh.json",
-        kind: Kind::Names,
-    },
-    Package {
-        name: "mod-search-aliases",
-        file: "mod-search-aliases.json",
-        kind: Kind::Aliases,
-    },
-    Package {
-        name: "mod-categories-zh",
-        file: "mod-categories-zh.json",
-        kind: Kind::Categories,
-    },
-];
 
 fn tables() -> &'static RwLock<Tables> {
     static TABLES: OnceLock<RwLock<Tables>> = OnceLock::new();
@@ -102,6 +54,15 @@ pub struct RefreshOutcome {
 #[must_use]
 pub fn cache_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(CACHE_DIR)
+}
+
+fn cached(path: &Path) -> Option<(Vec<u8>, Bundle)> {
+    if fs::metadata(path).ok()?.len() > MAX_SIZE as u64 {
+        return None;
+    }
+    let raw = fs::read(path).ok()?;
+    let data = Bundle::parse(&raw).ok()?;
+    Some((raw, data))
 }
 
 // 旧版缓存和内置数据均按完整的三张表加载，避免混用不同来源的译名与别名。
@@ -130,29 +91,31 @@ fn read_tables(dir: Option<&Path>) -> Option<Tables> {
     next.valid().then_some(next)
 }
 
-/// 离线启动也能使用基础译名。
-pub fn load_cache(data_dir: &Path) {
-    let next = fallback(&cache_dir(data_dir));
-    if let Ok(mut guard) = tables().write() {
-        *guard = next;
+/// 从本地加载三张表，返回是否命中有效期内的新版缓存。保留旧文件。
+pub fn load_cache(data_dir: &Path) -> bool {
+    let dir = cache_dir(data_dir);
+    let path = dir.join(BUNDLE);
+    if let Some((_, data)) = cached(&path) {
+        install(data.tables);
+        return recent(&path);
     }
+    install(fallback(&dir));
+    false
 }
 
-/// 缓存是否还在有效期内。
-///
-/// 任意一份缺失或过旧都算过期：否则会出现「译名是新的、别名还是三个月前的」。
+/// 缓存是否还在有效期内。旧版、损坏或时间异常的缓存应重新检查。
 #[must_use]
 pub fn cache_is_fresh(data_dir: &Path) -> bool {
-    let dir = cache_dir(data_dir);
-    let now = SystemTime::now();
+    let path = cache_dir(data_dir).join(BUNDLE);
+    recent(&path) && cached(&path).is_some()
+}
 
-    PACKAGES.iter().all(|package| {
-        std::fs::metadata(dir.join(package.file))
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age < CACHE_TTL)
-    })
+fn recent(path: &Path) -> bool {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age < CACHE_TTL)
 }
 
 /// 拉取最新数据，校验后写入缓存并替换内存表。
@@ -164,75 +127,40 @@ pub async fn refresh(
     data_dir: &Path,
 ) -> Result<RefreshOutcome, ModError> {
     let base = base.trim_end_matches('/');
+    let raw = downloader
+        .fetch_bytes_limited(
+            &format!("{base}/latest/download/manifest.json"),
+            crate::USER_AGENT,
+            16 * 1024,
+        )
+        .await
+        .map_err(|error| ModError::Network(error.to_string()))?;
+    let manifest = Manifest::parse(&raw)?;
 
-    // 先全部拉齐再落盘：只更新一半比不更新更难排查。
-    let mut fetched: Vec<(&Package, String, HashMap<String, String>)> = Vec::new();
-
-    for package in &PACKAGES {
-        let detail = fetch_detail(downloader, base, package.name).await?;
-
-        let bytes = downloader
-            .fetch_bytes_with_headers(
-                &format!("{base}{}", detail.download_url),
-                crate::USER_AGENT,
-                &[("Authorization", &format!("Bearer {}", token()))],
-            )
-            .await
-            .map_err(|error| ModError::Network(error.to_string()))?;
-
-        if !verify_sha256(&detail.sha256, &bytes) {
-            // 摘要不符意味着传坏了或被改过，这一份不能信。
-            return Err(ModError::Download(format!(
-                "{} 的 SHA-256 与仓库公布的不一致",
-                package.file
-            )));
-        }
-
-        let raw = String::from_utf8(bytes).map_err(|error| {
-            ModError::Download(format!("{} 不是合法的 UTF-8：{error}", package.file))
-        })?;
-
-        let parsed = parse(&raw, package.file);
-        if parsed.is_empty() {
-            // 空表等于「把已有译名全删了」，多半是发布时传错了文件。
-            return Err(ModError::Download(format!(
-                "{} 解析后是空的，拒绝覆盖本地缓存",
-                package.file
-            )));
-        }
-
-        fetched.push((package, raw, parsed));
+    let path = cache_dir(data_dir).join(BUNDLE);
+    if let Some((bytes, data)) = cached(&path)
+        && manifest.is_current(&data, &bytes)?
+    {
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(SystemTime::now()))
+            .map_err(|error| ModError::Download(format!("更新缓存时间失败：{error}")))?;
+        return Ok(install(data.tables));
     }
 
-    // 落盘：先全部写临时文件，再统一改名。这样中途失败时，磁盘上不会出现
-    // 「一半新一半旧」——`cache_is_fresh` 以最旧的那份为准，混着放会误判成新鲜。
-    let dir = cache_dir(data_dir);
-    std::fs::create_dir_all(&dir)
-        .map_err(|error| ModError::Download(format!("无法创建缓存目录：{error}")))?;
+    let url = format!("{base}/download/v{}/{BUNDLE}", manifest.version);
+    let bytes = downloader
+        .fetch_bytes_limited(&url, crate::USER_AGENT, manifest.size)
+        .await
+        .map_err(|error| ModError::Network(error.to_string()))?;
+    let next = manifest.verify(&bytes)?;
+    write_atomic(&path, &bytes)
+        .map_err(|error| ModError::Download(format!("替换缓存失败：{error}")))?;
+    Ok(install(next))
+}
 
-    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for (package, raw, _) in &fetched {
-        let target = dir.join(package.file);
-        let temp = target.with_extension("json.tmp");
-        std::fs::write(&temp, raw)
-            .map_err(|error| ModError::Download(format!("写入缓存失败：{error}")))?;
-        staged.push((temp, target));
-    }
-    for (temp, target) in staged {
-        std::fs::rename(&temp, &target)
-            .map_err(|error| ModError::Download(format!("替换缓存失败：{error}")))?;
-    }
-
-    // 内存表跟着换，界面不必重启就能用上新译名。
-    let mut next = Tables::default();
-    for (package, _, parsed) in fetched {
-        match package.kind {
-            Kind::Names => next.names = parsed,
-            Kind::Aliases => next.aliases = parsed,
-            Kind::Categories => next.categories = parsed,
-        }
-    }
-
+fn install(next: Tables) -> RefreshOutcome {
     let outcome = RefreshOutcome {
         names: next.names.len(),
         aliases: next.aliases.len(),
@@ -243,49 +171,7 @@ pub async fn refresh(
         *guard = next;
     }
 
-    Ok(outcome)
-}
-
-/// 仓库返回的制品详情（只取用得到的两个字段）。
-#[derive(Debug, Deserialize)]
-struct PackageDetail {
-    files: Vec<PackageFile>,
-}
-
-#[derive(Debug, Deserialize)]
-struct PackageFile {
-    download_url: String,
-    sha256: String,
-}
-
-/// 查一个制品的最新文件地址与摘要。
-///
-/// 这个接口**不需要令牌**（实测匿名可读），所以刻意不带 `Authorization`：
-/// 令牌只在真正下载文件时出现，能少发一次就少一次。
-async fn fetch_detail(
-    downloader: &HttpDownloader,
-    base: &str,
-    name: &str,
-) -> Result<PackageFile, ModError> {
-    let raw = downloader
-        .fetch_text_with_user_agent(&format!("{base}/api/v1/packages/{name}"), crate::USER_AGENT)
-        .await
-        .map_err(|error| ModError::Network(error.to_string()))?;
-
-    let detail: PackageDetail = serde_json::from_str(&raw)?;
-    detail
-        .files
-        .into_iter()
-        .next()
-        .ok_or_else(|| ModError::Download(format!("{name} 没有任何文件")))
-}
-
-fn parse(raw: &str, name: &str) -> HashMap<String, String> {
-    serde_json::from_str(raw).unwrap_or_else(|error| {
-        // 坏数据不该让调用方崩：对应那张表当作空，界面退回英文名。
-        eprintln!("{name} 解析失败：{error}");
-        HashMap::new()
-    })
+    outcome
 }
 
 /// 查一个项目的 slug 对应的中文名。
@@ -341,9 +227,9 @@ mod tests {
 
     fn set_tables(names: &str, aliases: &str, categories: &str) {
         let next = Tables {
-            names: parse(names, "names"),
-            aliases: parse(aliases, "aliases"),
-            categories: parse(categories, "categories"),
+            names: serde_json::from_str(names).unwrap(),
+            aliases: serde_json::from_str(aliases).unwrap(),
+            categories: serde_json::from_str(categories).unwrap(),
         };
         *tables().write().expect("锁可用") = next;
     }
@@ -420,6 +306,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(cache.join("mod-search-aliases.json"), "{坏掉的").unwrap();
+        std::fs::write(cache.join(BUNDLE), b"{}").unwrap();
         load_cache(dir.path());
 
         assert_eq!(zh_name("private-entry"), None);
@@ -430,19 +317,18 @@ mod tests {
     }
 
     #[test]
-    fn cache_is_stale_when_any_file_is_missing() {
+    fn cache_is_fresh_only_for_valid_recent_bundles() {
         let dir = TempDir::new().expect("临时目录");
-        assert!(!cache_is_fresh(dir.path()), "什么都没有时当然要拉");
-
         let cache = cache_dir(dir.path());
-        std::fs::create_dir_all(&cache).expect("建目录");
-        for package in &PACKAGES {
-            std::fs::write(cache.join(package.file), "{}").expect("写文件");
-        }
-        assert!(cache_is_fresh(dir.path()), "刚写完应该是新鲜的");
-
-        // 删掉其中一份：缺一份就整体算过期。
-        std::fs::remove_file(cache.join("mod-zh.json")).expect("删文件");
+        assert!(!cache_is_fresh(dir.path()));
+        let path = cache.join(BUNDLE);
+        let contents = br#"{"schema":1,"version":"2026.12.27.1","names":{"a":"x"},"aliases":{"b":"y"},"categories":{"c":"z"}}"#;
+        write_atomic(&path, contents).unwrap();
+        assert!(cache_is_fresh(dir.path()));
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::now() - CACHE_TTL).unwrap();
+        assert!(!cache_is_fresh(dir.path()));
+        file.set_modified(SystemTime::now() + CACHE_TTL).unwrap();
         assert!(!cache_is_fresh(dir.path()));
     }
 }

@@ -76,23 +76,11 @@ successful entry points. The CDN that delivered the content may differ.
 or other instance directories. Older instances without this marker can only be removed from
 the list. The backend rechecks the directory and saves the configuration before deleting files.
 
-### Token for the name database
+### Trust boundary of mod translations
 
-Mod Chinese names are not shipped with the installer; they are fetched from a private artifact
-registry at startup (see section 10 of [CONTRIBUTING.en.md](CONTRIBUTING.en.md)). That leads to an
-uncomfortable fact: **the download token ships with the client**, and anyone can extract it from the
-binary.
+The launcher reads [translation releases](https://github.com/luoqingciya/Qingci-Mod-Translations/releases) anonymously. When the cache is missing, invalid or 24 hours old, it checks the manifest (16 KiB limit) in the background. It fetches the versioned bundle (16 MiB limit) from the same fixed repository. It checks the version, length, SHA-256 and all three tables before atomically replacing `mod-data/translations.json`. Failed checks leave local data available.
 
-- Its scope is **only** download access to the `qcl-mod` folder, so the worst case is that someone
-  downloads three public translation files. Do not widen that scope, and do not use it to reach
-  anything else in the registry.
-- The token appears on exactly one request — the file download. It is **not** set as a default
-  header: the same client also talks to Mojang and Modrinth, and the token must not show up there
-  or in any log.
-- Downloaded data is checked against the SHA-256 the registry publishes. Note this is the same
-  situation as BMCLAPI below: **the digest also comes from the same server**, so it proves the
-  transfer was not corrupted, not that the content came from us. The real trust anchor is the
-  registry itself.
+The manifest and bundle share a publisher. The digest detects corruption and mismatched downloads. A compromised publisher could replace both files. The former service administrator should revoke the read-only credential distributed in older clients and Git history.
 
 ### Not yet implemented (current risk)
 
