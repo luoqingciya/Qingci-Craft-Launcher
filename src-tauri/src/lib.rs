@@ -831,10 +831,9 @@ pub fn run() {
             // 「上次的令牌过期了」弹一条错误。
             auth::restore_session(app.handle().clone());
 
-            // 译名库：先用本地缓存（有就立刻可用），再在后台拉一次最新的。
+            // 优先读取新版缓存、旧表或离线词条，缓存过期或缺失时在后台检查清单。
             // 启动路径上不等待网络——译名只是锦上添花，不该拖慢开窗。
-            qcl_mods::zh_names::load_cache(&data_dir);
-            if !qcl_mods::zh_names::cache_is_fresh(&data_dir) {
+            if !qcl_mods::zh_names::load_cache(&data_dir) {
                 tauri::async_runtime::spawn(async move {
                     let refreshed = qcl_mods::zh_names::refresh(
                         &downloader,
@@ -845,11 +844,11 @@ pub fn run() {
 
                     match refreshed {
                         Ok(outcome) => eprintln!(
-                            "译名库已更新：{} 条译名 / {} 条别名",
+                            "译名库已就绪：{} 条译名 / {} 条别名",
                             outcome.names, outcome.aliases
                         ),
-                        // 拉不到就继续用缓存：这是可接受的降级，不是错误弹窗的理由。
-                        Err(error) => eprintln!("译名库更新失败，继续用缓存：{error}"),
+                        // 拉不到就继续用本地译名：这是可接受的降级，不是错误弹窗的理由。
+                        Err(error) => eprintln!("译名库更新失败，继续使用现有译名：{error}"),
                     }
                 });
             }
