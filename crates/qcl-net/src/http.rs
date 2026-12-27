@@ -363,7 +363,7 @@ impl HttpDownloader {
             .ok_or_else(|| DownloadError::Other(format!("无法解析 Content-Range：{header}")))
     }
 
-    /// 直接请求给定地址一次，不换源、不重试。用于 Modrinth、译名库和手动测速。
+    /// 直接请求给定地址一次，不换源、不重试。用于 Modrinth 和手动测速。
     pub async fn fetch_text_with_user_agent(
         &self,
         url: &str,
@@ -375,11 +375,41 @@ impl HttpDownloader {
         String::from_utf8(bytes).map_err(|error| DownloadError::Other(error.to_string()))
     }
 
-    /// 带额外请求头的文本请求。
+    /// 直接读取有大小上限的公开数据，如译名清单和数据包，不切换游戏镜像。
     ///
-    /// 用于私有制品仓库：它要求 `Authorization: Bearer <token>`。令牌只在这些请求里带，
-    /// **不设成客户端的默认头**——同一份客户端还发往 Mojang 与 Modrinth，令牌不该出现在
-    /// 那些请求里，也不该被任何日志打印出来。
+    /// 先检查已知长度，分块传输或长度声明不可靠时仍逐块限制实际接收的字节数。
+    pub async fn fetch_bytes_limited(
+        &self,
+        url: &str,
+        user_agent: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, DownloadError> {
+        let request = self
+            .client
+            .get(url)
+            .header(reqwest::header::USER_AGENT, user_agent);
+        let response = send(request, false).await?;
+        let too_large = || DownloadError::Other(format!("响应超过 {max_bytes} 字节上限"));
+        if response
+            .content_length()
+            .is_some_and(|n| n > max_bytes as u64)
+        {
+            return Err(too_large());
+        }
+
+        let mut body = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| DownloadError::Network(error.to_string()))?;
+            if chunk.len() > max_bytes - body.len() {
+                return Err(too_large());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    }
+
+    /// 带额外请求头的文本请求。凭据仅用于指定请求，不能设成客户端默认头。
     pub async fn fetch_text_with_headers(
         &self,
         url: &str,

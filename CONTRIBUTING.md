@@ -142,58 +142,17 @@ Conventional Commits 的实际原因——规范与否直接决定用户看到�
 
 ## 10. 模组中文译名库
 
-Modrinth 的搜索索引只有英文（中文关键词返回 0 条），所以中文名靠一份译名库。
+译名在独立仓库 [Qingci-Mod-Translations](https://github.com/luoqingciya/Qingci-Mod-Translations) 维护。请直接向数据仓库提交 PR。合并到 main 时会校验三张表并自动发布数据包，日常更新无需发布新版启动器。
 
-**数据不在仓库里**，托管在私有制品仓库的 `qcl-mod` 文件夹下，客户端启动时拉一份到本地缓存。
-这样改译名不必发版——改网站，客户端下次启动生效（24 小时内不重复拉取）。
+| 源文件 | 用途 |
+|---|---|
+| [mod-zh.json](https://github.com/luoqingciya/Qingci-Mod-Translations/blob/main/data/mod-zh.json) | Modrinth 项目 slug → 中文显示名 |
+| [mod-search-aliases.json](https://github.com/luoqingciya/Qingci-Mod-Translations/blob/main/data/mod-search-aliases.json) | 中文搜索词 → 英文关键词，例如「钠」对应 `sodium` |
+| [mod-categories-zh.json](https://github.com/luoqingciya/Qingci-Mod-Translations/blob/main/data/mod-categories-zh.json) | 19 个固定分类 ID → 中文标签 |
 
-| 制品名 | 缓存文件 | 作用 |
-|---|---|---|
-| `mod-zh` | `mod-zh.json` | slug → 中文名（结果显示用） |
-| `mod-search-aliases` | `mod-search-aliases.json` | 中文搜索词 → 英文关键词（输入「钠」时实际搜 `sodium`） |
-| `mod-categories-zh` | `mod-categories-zh.json` | Modrinth 分类 id → 中文标签（筛选按钮用） |
+需要调整离线基础词条时，从数据仓库的同一个发布标签复制这三张表到 `crates/qcl-mods/src/embedded/`，然后运行 `cargo test -p qcl-mods`。这份快照供首次启动和缓存损坏时使用。
 
-格式还是简单的键值对，键是项目的 **slug**：
-
-```json
-{
-  "sodium": "钠",
-  "create": "机械动力"
-}
-```
-
-### 改译名
-
-1. 在 `https://modrinth.com/mod/<slug>` 确认 slug 与项目对得上
-2. 在制品仓库把对应文件发一个新版本（**三个文件一起发**——客户端要么全换、要么全不动）
-3. 客户端下次启动生效；想立刻看到效果，删掉本地缓存目录再启动
-
-客户端对拉下来的数据有几道检查，写错会**整次作废、保留旧缓存**：
-
-- 每份文件按仓库公布的 **SHA-256** 校验
-- 解析后为空表会被拒绝（那多半是发布时传错了文件）
-- 任何一份失败都不写盘，避免出现「名字是新的、别名还是旧的」
-
-### 本地调试
-
-缓存目录在应用数据目录下的 `mod-data/`：
-
-- Windows 安装版：`%APPDATA%\cn.luoqingciya.qcl\mod-data\`
-- 便携版：exe 旁边的 `mod-data/`
-
-直接改这里的 JSON 再重启就能看到效果，不必碰服务器。
-
-令牌：`qcl-mods` 里内置了一个只对 `qcl-mod` 文件夹有 download 权限的令牌，
-所以本地构建不需要额外配置。CI 可以用 `QCL_PYPI_TOKEN` 环境变量覆盖它。
-
-### 几条约定
-
-- 只译**名字**，不译描述。描述是长文本、术语密集，机翻质量不稳；界面上给了
-  「在 Modrinth 查看」入口。
-- 专有名词可以保留原文（如 `Fabric API`、`Jade`）。
-- 名字里带说明时用中点分隔：`"iris": "铱 · 光影加载器"`。
-- 分类固定 19 个（Modrinth 的标签集），不要增删 id；只调整中文标签。
-- 别名表加一行即可生效——输入中文时后端先查这张表，查不到就原样搜。
+译名缓存位于启动器配置目录旁的 `mod-data/`，由所有实例共享。v0.1.16 使用旧制品服务和三个独立 JSON 缓存，迁移期间请保留这些文件。新版优先使用已校验的数据包，其次整组加载旧表，最后使用内置词条。
 
 ## 11. 发版
 

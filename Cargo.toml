@@ -19,7 +19,7 @@ serde_json = "1.0.154"
 thiserror = "2.0.21"
 regex-lite = "0.1.9"
 sha1 = "0.11.0"
-# 私有仓库（译名库）用 SHA-256 而不是 SHA-1：那是我们自己发的包，没理由沿用旧摘要。
+# 模组译名库的发布清单使用 SHA-256 校验数据包。
 sha2 = "0.11.0"
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "fs", "io-util", "net", "process", "signal"] }
 reqwest = { version = "0.13.5", features = ["stream", "json", "form"] }

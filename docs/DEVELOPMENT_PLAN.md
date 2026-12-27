@@ -121,7 +121,7 @@
 | `qcl-platform` | 平台探测（系统版本决定 GC 参数） | — | 纯函数单测 |
 | `qcl-auth` | 设备码登录、XBL/XSTS 换取、刷新 | reqwest | 纯函数化状态机单测 + 真实端点（`#[ignore]`） |
 | `qcl-java` | 本机 JRE 探测（JAVA_HOME / PATH / 常见安装路径 / 注册表）、按需安装 | reqwest, zip | 目录扫描夹具单测 |
-| `qcl-mods` | Modrinth 搜索、安装（含依赖补全）、卸载、更新检查、中文译名库 | reqwest, qcl-net | 纯逻辑单测 + 数据表校验 |
+| `qcl-mods` | Modrinth 搜索、安装（含依赖补全）、卸载、更新检查、[独立译名库](https://github.com/luoqingciya/Qingci-Mod-Translations)及离线缓存 | reqwest, qcl-net | 纯逻辑单测 + 数据表校验 |
 | `qcl-cli` | headless 启动入口，用于 CI 冒烟与问题复现 | clap | 集成测试（Linux + xvfb） |
 | `src-tauri` | IPC 命令、事件、窗口 | tauri, 上述 crate | 纯函数与 IPC 契约单测 |
 
