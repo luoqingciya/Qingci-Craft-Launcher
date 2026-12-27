@@ -10,7 +10,15 @@
 //! 存在系统凭据库里（Windows Credential Manager / macOS Keychain / Linux Secret
 //! Service），不写配置文件——配置文件是明文，谁都能读。
 
-use keyring::Entry;
+use std::sync::Arc;
+
+#[cfg(target_os = "macos")]
+use apple_native_keyring_store::keychain::Store;
+use keyring_core::{CredentialStore, Entry};
+#[cfg(target_os = "windows")]
+use windows_native_keyring_store::Store;
+#[cfg(all(unix, not(target_os = "macos")))]
+use zbus_secret_service_keyring_store::Store;
 
 /// 凭据库里的服务名，用应用标识符。
 const SERVICE: &str = "cn.luoqingciya.qcl";
@@ -31,7 +39,7 @@ pub trait TokenStore: Send + Sync {
 }
 
 /// 系统凭据库。
-pub struct KeyringStore;
+pub struct KeyringStore(Arc<CredentialStore>);
 
 impl KeyringStore {
     /// 凭据库可用时返回 `Some`。
@@ -39,28 +47,34 @@ impl KeyringStore {
     /// Linux 上没有 Secret Service（比如精简容器、没登录桌面会话）时会不可用，
     /// 此时调用方应当退化成「不持久化」而不是报错——登录本身仍然能用。
     pub fn new() -> Option<Self> {
-        Entry::store_status().as_ref().ok().map(|()| Self)
+        Some(Self(Store::new().ok()?))
+    }
+
+    // 沿用旧版 keyring 的服务名、用户名和默认属性，原有账号无须迁移。
+    fn entry(&self) -> keyring_core::Result<Entry> {
+        self.0.build(SERVICE, ACCOUNT, None)
     }
 }
 
 impl TokenStore for KeyringStore {
     fn load(&self) -> Option<String> {
-        // `Entry::new` 失败说明凭据库不可用；`get_password` 失败多半是这条凭据
+        // 获取条目失败说明凭据库不可用；`get_password` 失败多半是这条凭据
         // 还不存在（首次登录）。两者对调用方的意义一样：没有可用的刷新令牌。
-        let entry = Entry::new(SERVICE, ACCOUNT).ok()?;
+        let entry = self.entry().ok()?;
         entry.get_password().ok().filter(|value| !value.is_empty())
     }
 
     fn save(&self, token: &str) -> Result<(), String> {
-        let entry =
-            Entry::new(SERVICE, ACCOUNT).map_err(|error| format!("凭据库不可用：{error}"))?;
+        let entry = self
+            .entry()
+            .map_err(|error| format!("凭据库不可用：{error}"))?;
         entry
             .set_password(token)
             .map_err(|error| format!("写入凭据库失败：{error}"))
     }
 
     fn clear(&self) {
-        if let Ok(entry) = Entry::new(SERVICE, ACCOUNT) {
+        if let Ok(entry) = self.entry() {
             // 删不存在的凭据会报错，这里不关心。
             let _ = entry.delete_credential();
         }
@@ -86,7 +100,27 @@ impl TokenStore for NullStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{NullStore, TokenStore};
+    use super::{KeyringStore, NullStore, TokenStore};
+
+    #[test]
+    fn credentials_keep_the_previous_service_and_account() {
+        let store = KeyringStore(keyring_core::mock::Store::new().unwrap());
+        let previous = store
+            .0
+            .build("cn.luoqingciya.qcl", "microsoft-refresh-token", None)
+            .unwrap();
+        previous.set_password("old").unwrap();
+        assert_eq!(store.load().as_deref(), Some("old"));
+        store.save("refreshed").unwrap();
+        assert_eq!(previous.get_password().unwrap(), "refreshed");
+        store.clear();
+        assert!(matches!(
+            previous.get_password(),
+            Err(keyring_core::Error::NoEntry)
+        ));
+        store.clear();
+        assert!(store.load().is_none());
+    }
 
     #[test]
     fn 没有凭据库时不报错只是存不了() {

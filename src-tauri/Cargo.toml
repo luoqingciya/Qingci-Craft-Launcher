@@ -29,7 +29,11 @@ qcl-mods = { version = "0.1.0", path = "../crates/qcl-mods" }
 qcl-auth = { version = "0.1.0", path = "../crates/qcl-auth" }
 tauri = { version = "2.12.5", features = [] }
 tauri-plugin-dialog = "2.8.3"
-tauri-plugin-opener = "2.7.2"
+# 两个正式版插件仍依赖受 RUSTSEC-2026-0724 影响的 zbus 5。
+# 固定上游迁移讨论 tauri-apps/plugins-workspace#3716 对应的两份补丁。
+# 正式版支持 zbus 6 后恢复 crates.io 依赖并移除 deny.toml 的 Git 来源。
+tauri-plugin-opener = { version = "2.7.3", git = "https://github.com/owenpkent/plugins-workspace", rev = "12dcdfb3b68f0d616de70cbc46337008162dccd4" }
+tauri-plugin-single-instance = { version = "2.5.5", git = "https://github.com/owenpkent/plugins-workspace", rev = "6ec1da4909b1ee17fdd52afbfeb518051419485b" }
 dunce.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -46,8 +50,17 @@ tauri-plugin-updater = { version = "2.14.0", default-features = false, features 
     "system-proxy",
 ] }
 tauri-plugin-process = "2.4.0"
-keyring = { version = "4.2.0", features = ["apple-native-keyring-store"] }
-tauri-plugin-single-instance = "2.5.4"
+# 直接使用 keyring 的平台存储，避免 v1 聚合特性固定的旧版 Secret Service。
+keyring-core = "1.0.1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = "1.1.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus-secret-service-keyring-store = { version = "2.0.0", features = ["crypto-rust"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

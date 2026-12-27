@@ -58,7 +58,7 @@
 | 校验 | `sha1`（RustCrypto） | Mojang 资源校验算法为 SHA-1 |
 | 错误处理 | `thiserror`（库）/ `anyhow`（应用层） | 库层需要可分类错误，应用层只需上下文链 |
 | 日志 | `tracing` + `tracing-subscriber` | 结构化 span，可同时落文件与推送到前端控制台 |
-| 令牌存储 | `keyring`（v3） | 走系统凭据库（Windows Credential Manager / macOS Keychain / Linux Secret Service），**不落明文** |
+| 令牌存储 | `keyring-core` 和各平台存储库 | 走系统凭据库（Windows Credential Manager / macOS Keychain / Linux Secret Service），**不落明文** |
 | 配置存储 | JSON 文件（`serde`） | 实例量级为个位数到几十，引入 SQLite 属于过度设计 |
 | 单实例 / 自动更新 | `tauri-plugin-single-instance` / `tauri-plugin-updater` | 官方插件，签名校验内置 |
 | 前端测试 | `vitest` + `@testing-library/react` | 与 Vite 同源，零额外构建配置 |
@@ -125,7 +125,7 @@
 | `qcl-cli` | headless 启动入口，用于 CI 冒烟与问题复现 | clap | 集成测试（Linux + xvfb） |
 | `src-tauri` | IPC 命令、事件、窗口 | tauri, 上述 crate | 纯函数与 IPC 契约单测 |
 
-> `keyring` 尚未引入：令牌持久化还没实现（当前只有离线账户）。
+> Linux 通过 Secret Service 管理刷新令牌。单实例、文件定位和凭据存储共用 zbus 6.9 及以上版本。Tauri 插件正式支持该版本后，移除两个固定的 Git 提交和对应的来源许可。
 
 ### 3.3 一次启动的数据流
 
